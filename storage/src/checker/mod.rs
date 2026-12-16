@@ -24,6 +24,7 @@ use crate::NodeStore;
 use crate::Path;
 use crate::ReadableStorage;
 use crate::RootReader;
+use crate::SharedNode;
 use crate::StoredAreaParent;
 use crate::TrieNodeParent;
 use crate::WritableStorage;
@@ -32,6 +33,7 @@ use crate::nodestore::NodeStoreHeader;
 use crate::nodestore::alloc::FreeAreaWithMetadata;
 use crate::nodestore::primitives::AreaIndex;
 use crate::nodestore::primitives::area_size_iter;
+use crate::pack::Pack;
 
 const OS_PAGE_SIZE: u64 = 4096;
 
@@ -137,6 +139,44 @@ impl Default for TrieStats {
     }
 }
 
+impl TrieStats {
+    // A pack owns one physical area, classified by its root. Key counts, branch
+    // fanout and leaf depths still describe every logical node in the trie.
+    fn record_area(&mut self, address: LinearAddress, index: AreaIndex, used: u64, node: &Node) {
+        let size = index.size();
+        let smallest = if index.is_pack() {
+            AreaIndex::for_pack(used)
+        } else {
+            AreaIndex::from_size(used)
+        }
+        .expect("record fits in its checked area");
+        let (areas, bytes, low_occupancy) = match node {
+            Node::Branch(_) => (
+                &mut self.branch_area_counts,
+                &mut self.branch_bytes,
+                &mut self.low_occupancy_branch_area_count,
+            ),
+            Node::Leaf(_) => (
+                &mut self.leaf_area_counts,
+                &mut self.leaf_bytes,
+                &mut self.low_occupancy_leaf_area_count,
+            ),
+        };
+        let count = areas.entry(size).or_default();
+        *count = count.saturating_add(1);
+        *bytes = bytes.saturating_add(used);
+        if smallest < index {
+            *low_occupancy = low_occupancy.saturating_add(1);
+        }
+        if extra_read_pages(address, size).is_some_and(|pages| pages > 0) {
+            self.area_extra_unaligned_page = self.area_extra_unaligned_page.saturating_add(1);
+        }
+        if extra_read_pages(address, used).is_some_and(|pages| pages > 0) {
+            self.node_extra_unaligned_page = self.node_extra_unaligned_page.saturating_add(1);
+        }
+    }
+}
+
 /// Statistics about the free list
 #[derive(Clone, Debug, PartialEq)]
 pub struct FreeListsStats {
@@ -156,6 +196,8 @@ impl Default for FreeListsStats {
 }
 
 struct SubTrieMetadata {
+    /// Virtual descendants reuse their containing pack's address for diagnostics.
+    virtual_node: Option<SharedNode>,
     root_address: LinearAddress,
     root_hash: HashType,
     parent: TrieNodeParent,
@@ -265,6 +307,7 @@ where
         skip_visited: bool,
     ) -> (TrieStats, Vec<CheckerError>) {
         let trie = SubTrieMetadata {
+            virtual_node: None,
             root_address,
             root_hash,
             parent: TrieNodeParent::Root,
@@ -292,6 +335,7 @@ where
         hash_check: bool,
     ) -> Result<(), Vec<CheckerError>> {
         let SubTrieMetadata {
+            virtual_node,
             root_address: subtrie_root_address,
             root_hash: subtrie_root_hash,
             parent,
@@ -310,7 +354,7 @@ where
             }]
         };
 
-        if skip_visited && visited.contains(subtrie_root_address) {
+        if virtual_node.is_none() && skip_visited && visited.contains(subtrie_root_address) {
             // A skipped node is checked only against the hash its parent
             // stores, and only with hash checking. Without it, a pointer to
             // any aligned address inside a visited area is accepted unread.
@@ -345,21 +389,42 @@ where
             return Ok(());
         }
 
-        // read the node from the disk - we avoid cache since we will never visit the same node twice
-        let mut stream = self.area_stream(subtrie_root_address).map_err(io_error)?;
-        let area_index = self.read_area_index(&mut stream).map_err(io_error)?;
-        let area_size = area_index.size();
-        let (node, node_bytes) = self.read_node_from_stream(&mut stream).map_err(io_error)?;
-
-        // check if the node fits in the area, equal is not allowed due to 1-byte area size index
-        if node_bytes > area_size {
-            return Err(vec![CheckerError::NodeLargerThanArea {
-                area_start: subtrie_root_address,
-                area_size,
-                node_bytes,
-                parent,
-            }]);
-        }
+        let (node, area) = if let Some(node) = virtual_node {
+            (node, None)
+        } else {
+            let mut stream = self.area_stream(subtrie_root_address).map_err(io_error)?;
+            let index = self.read_area_index(&mut stream).map_err(io_error)?;
+            let (node, node_bytes) = if index.is_pack() {
+                let pack_error = |error| {
+                    io_error(FileIoError::new(
+                        error,
+                        None,
+                        subtrie_root_address.get(),
+                        Some("read pack".into()),
+                    ))
+                };
+                if !H::ALGORITHM.is_ethereum() {
+                    return Err(pack_error(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "packed area outside an Ethereum trie",
+                    )));
+                }
+                let pack = Pack::read(index, &mut stream).map_err(pack_error)?;
+                let used = pack.bytes.len() as u64;
+                (pack.expand(false).map_err(pack_error)?.into(), used)
+            } else {
+                self.read_node_from_stream(&mut stream).map_err(io_error)?
+            };
+            if node_bytes > index.size() {
+                return Err(vec![CheckerError::NodeLargerThanArea {
+                    area_start: subtrie_root_address,
+                    area_size: index.size(),
+                    node_bytes,
+                    parent,
+                }]);
+            }
+            (node, Some((index, node_bytes)))
+        };
 
         // if the node has a value, check that the key is valid
         let mut current_path_prefix = path_prefix.clone();
@@ -386,129 +451,64 @@ where
             }
         }
 
-        // check that the area is within bounds and does not intersect with other areas and mark it as visiteds
-        visited.insert_area(
-            subtrie_root_address,
-            area_size,
-            StoredAreaParent::TrieNode(parent),
-        )?;
-
-        // at this point we have checked this area is correct - update progress bar, collect stats, and recursively traverse the children
-        update_progress_bar(progress_bar, visited);
-
-        // collect trie stats
-        {
-            if let Some(value) = node.value() {
-                // collect kv count
-                trie_stats.kv_count = trie_stats.kv_count.saturating_add(1);
-                // collect kv pair bytes - this is the minimum number of bytes needed to store the data
-                let key_bytes = current_path_prefix.0.len().div_ceil(2);
-                let value_bytes = value.len();
-                trie_stats.kv_bytes = trie_stats
-                    .kv_bytes
-                    .saturating_add(key_bytes as u64)
-                    .saturating_add(value_bytes as u64);
-            }
-            // collect the number of areas that requires reading an extra page due to not being aligned
-            if extra_read_pages(subtrie_root_address, area_size)
-                .expect("impossible since we checked in visited.insert_area()")
-                > 0
-            {
-                trie_stats.area_extra_unaligned_page =
-                    trie_stats.area_extra_unaligned_page.saturating_add(1);
-            }
-            // collect the number of nodes that requires reading an extra page due to not being aligned
-            if extra_read_pages(subtrie_root_address, node_bytes)
-                .expect("impossible since we checked in visited.insert_area()")
-                > 0
-            {
-                trie_stats.node_extra_unaligned_page =
-                    trie_stats.node_extra_unaligned_page.saturating_add(1);
-            }
+        if let Some((index, used)) = area {
+            visited.insert_area(
+                subtrie_root_address,
+                index.size(),
+                StoredAreaParent::TrieNode(parent),
+            )?;
+            update_progress_bar(progress_bar, visited);
+            trie_stats.record_area(subtrie_root_address, index, used, &node);
         }
 
-        // collect more stats and recursively traverse the children
+        if let Some(value) = node.value() {
+            trie_stats.kv_count = trie_stats.kv_count.saturating_add(1);
+            trie_stats.kv_bytes = trie_stats
+                .kv_bytes
+                .saturating_add(current_path_prefix.0.len().div_ceil(2) as u64)
+                .saturating_add(value.len() as u64);
+        }
+
+        let Node::Branch(branch) = node.as_ref() else {
+            let depth_count = trie_stats.depths.entry(depth).or_default();
+            *depth_count = depth_count.saturating_add(1);
+            return Ok(());
+        };
+        let num_children = branch.children.count();
+        let count = trie_stats
+            .branching_factors
+            .entry(num_children)
+            .or_default();
+        *count = count.saturating_add(1);
+
+        // A durable link can sit below several virtual branches in an account pack.
         let mut errors = Vec::new();
-        match node.as_ref() {
-            Node::Branch(branch) => {
-                let persist_info = branch.persist_info();
-                let num_children = persist_info.count();
-                {
-                    // update the branch area count
-                    let branch_area_count = trie_stats
-                        .branch_area_counts
-                        .get_mut(&area_size)
-                        .expect("area size is initialized when trie_stats is created and we checked that node_bytes <= area_size");
-                    *branch_area_count = branch_area_count.saturating_add(1);
-                    // collect the branch bytes
-                    trie_stats.branch_bytes = trie_stats.branch_bytes.saturating_add(node_bytes);
-                    // collect low occupancy area count, add 1 for the area size index byte
-                    let smallest_area_index = AreaIndex::from_size(node_bytes)
-                        .expect("impossible since we checked that node_bytes <= area_size");
-                    if smallest_area_index < area_index {
-                        trie_stats.low_occupancy_branch_area_count =
-                            trie_stats.low_occupancy_branch_area_count.saturating_add(1);
-                    }
-                    // collect the branching factor distribution
-                    let branching_factor_count = trie_stats
-                        .branching_factors
-                        .entry(num_children)
-                        .or_insert(0);
-                    *branching_factor_count = branching_factor_count.saturating_add(1);
-                }
-
-                // this is an internal node, traverse the children
-                for (nibble, (address, hash)) in persist_info
-                    .into_iter()
-                    .filter_map(|(idx, slot)| slot.map(|child| (idx, child)))
-                {
-                    let parent = TrieNodeParent::Parent(subtrie_root_address, nibble);
-                    let mut child_path_prefix = current_path_prefix.clone();
-                    child_path_prefix.0.push(nibble.as_u8());
-                    let child_subtrie = SubTrieMetadata {
-                        root_address: address,
-                        root_hash: hash.clone(),
-                        parent,
-                        depth: depth.saturating_add(1),
-                        path_prefix: child_path_prefix,
-                        has_peers: num_children != 1,
-                        skip_visited,
-                    };
-                    if let Err(e) = crate::stack::ensure_stack(|| {
-                        self.visit_trie_helper(
-                            child_subtrie,
-                            visited,
-                            trie_stats,
-                            progress_bar,
-                            hash_check,
-                        )
-                    }) {
-                        errors.extend(e);
-                    }
-                }
-            }
-            Node::Leaf(_) => {
-                // update the leaf area count
-                let leaf_area_count = trie_stats
-                 .leaf_area_counts
-                 .get_mut(&area_size)
-                 .expect("area size is initialized when trie_stats is created and we checked that node_bytes <= area_size");
-                *leaf_area_count = leaf_area_count.saturating_add(1);
-                // collect the leaf bytes
-                trie_stats.leaf_bytes = trie_stats.leaf_bytes.saturating_add(node_bytes);
-                // collect low occupancy area count, add 1 for the area size index byte
-                let smallest_area_index = AreaIndex::from_size(node_bytes)
-                    .expect("impossible since we checked that node_bytes <= area_size");
-                if smallest_area_index < area_index {
-                    trie_stats.low_occupancy_leaf_area_count =
-                        trie_stats.low_occupancy_leaf_area_count.saturating_add(1);
-                }
-                // collect the depth distribution
-                let depth_count = trie_stats.depths.entry(depth).or_insert(0);
-                *depth_count = depth_count.saturating_add(1);
+        for (nibble, child) in branch.children.iter_present() {
+            let (root_address, virtual_node) = match child.persisted_address() {
+                Some(address) => (address, None),
+                None => (
+                    subtrie_root_address,
+                    Some(child.as_shared_node(self).map_err(io_error)?),
+                ),
+            };
+            let mut child_path_prefix = current_path_prefix.clone();
+            child_path_prefix.0.push(nibble.as_u8());
+            let child_subtrie = SubTrieMetadata {
+                virtual_node,
+                root_address,
+                root_hash: child.hash().expect("decoded children have hashes").clone(),
+                parent: TrieNodeParent::Parent(subtrie_root_address, nibble),
+                depth: depth.saturating_add(1),
+                path_prefix: child_path_prefix,
+                has_peers: num_children != 1,
+                skip_visited,
+            };
+            if let Err(e) = crate::stack::ensure_stack(|| {
+                self.visit_trie_helper(child_subtrie, visited, trie_stats, progress_bar, hash_check)
+            }) {
+                errors.extend(e);
             }
         }
-
         if errors.is_empty() {
             Ok(())
         } else {
@@ -579,9 +579,7 @@ where
             // collect the free list stats
             {
                 // collect the free lists area distribution
-                let area_count = area_counts
-                    .get_mut(&area_size)
-                    .expect("area size is initialized when free_list_stats is created");
+                let area_count = area_counts.entry(area_size).or_default();
                 *area_count = area_count.saturating_add(1);
                 // collect the multi-page area count
                 if extra_read_pages(addr, area_size)
@@ -1060,6 +1058,78 @@ mod test {
         assert_eq!(complement.into_iter().collect::<Vec<_>>(), vec![]);
         assert_eq!(stats, test_trie.stats);
         assert_eq!(errors, vec![]);
+    }
+
+    #[test]
+    fn packed_accounts_reach_external_storage_once() {
+        type Store = NodeStore<Committed, MemStore, EthHash>;
+        let store = Store::new_empty_committed(
+            MemStore::new(Vec::new()).into(),
+            DeletedNodeTracking::Enabled,
+        );
+        let slot = Node::Leaf(LeafNode {
+            partial_path: Path::from([0; 63]),
+            value: Box::new([1]),
+        });
+        let slot_addr = LinearAddress::new(NodeStoreHeader::SIZE).unwrap();
+        let slot_hash = Store::compute_node_ethhash(&slot, &Path::from([0; 65]), false);
+        let (slot_bytes, slot_size) = test_write_new_node(&store, &slot, slot_addr.get());
+
+        let mut storage = Children::new();
+        storage[PathComponent::ALL[0]] = Some(Child::AddressWithHash(slot_addr, slot_hash));
+        let value: Box<[u8]> = Box::new([0xc4, 0x80, 0x80, 0x80, 0x80]);
+        let contract = Node::Branch(Box::new(BranchNode {
+            partial_path: Path::new(),
+            value: Some(value.clone()),
+            children: storage,
+        }));
+        let account = Node::Leaf(LeafNode {
+            partial_path: Path::new(),
+            value,
+        });
+        let mut children = Children::new();
+        children[PathComponent::ALL[0]] = Some(Child::Node(contract.clone()));
+        children[PathComponent::ALL[1]] = Some(Child::Node(account.clone()));
+        let branch = Node::Branch(Box::new(BranchNode {
+            partial_path: Path::new(),
+            value: None,
+            children,
+        }));
+        let mut builder = crate::pack::Builder::plan(&branch, 63).unwrap();
+        builder.push(&contract, &Path::from([0; 64])).unwrap();
+        builder.push(&account, &Path::from([1; 64])).unwrap();
+        let pack = builder.finish().unwrap();
+        let pack_addr = slot_addr.advance(slot_size).unwrap();
+        store.storage().write(pack_addr.get(), &pack.bytes).unwrap();
+        let pack_bytes = pack.bytes.len() as u64;
+        let pack_size = AreaIndex::for_pack(pack_bytes).unwrap().size();
+        let high_watermark = pack_addr.advance(pack_size).unwrap().get();
+
+        let path_prefix = Path::from([0; 63]);
+        let root_hash = hash_node::<EthHash>(&pack.expand(false).unwrap(), &path_prefix);
+        let subtree = SubTrieMetadata {
+            virtual_node: None,
+            root_address: pack_addr,
+            root_hash,
+            parent: TrieNodeParent::Root,
+            depth: 0,
+            path_prefix,
+            has_peers: false,
+            skip_visited: true,
+        };
+        let mut visited = LinearAddressRangeSet::new(high_watermark).unwrap();
+        let mut stats = TrieStats::default();
+        store
+            .visit_trie_helper(subtree, &mut visited, &mut stats, None, true)
+            .unwrap();
+        assert!(visited.complement().into_iter().next().is_none());
+        assert_eq!(stats.kv_count, 3);
+        assert_eq!(stats.branch_bytes, pack_bytes);
+        assert_eq!(stats.leaf_bytes, slot_bytes);
+        assert_eq!(stats.branch_area_counts.get(&pack_size), Some(&1));
+        assert_eq!(stats.leaf_area_counts.get(&slot_size), Some(&1));
+        assert_eq!(stats.low_occupancy_branch_area_count, 0);
+        assert_eq!(stats.depths, BTreeMap::from([(1, 1), (2, 1)]));
     }
 
     #[hash_mode]
