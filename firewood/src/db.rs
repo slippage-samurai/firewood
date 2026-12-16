@@ -2673,41 +2673,18 @@ mod test {
 
     #[hash_mode]
     #[test]
-    fn test_backwards_compatible_magic_string<H: HashMode>() {
-        use std::os::unix::fs::FileExt;
+    fn test_reject_stock_header_without_writing<H: HashMode>() {
+        let mut db = TestDb::<H>::new_with_config(DbConfig::builder().truncate(true).build());
+        db.db.take().unwrap().close().unwrap();
+        let path = db.path().join(crate::manager::DB_FILE_NAME);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let magic = bytes.first_chunk_mut::<16>().unwrap();
+        assert_eq!(magic, b"firewood-9000-v1");
+        *magic = *b"firewood-v1-hfix";
+        std::fs::write(&path, &bytes).unwrap();
 
-        let testdb = TestDb::<H>::new();
-
-        testdb
-            .propose([(b"key", b"value")])
-            .unwrap()
-            .commit()
-            .unwrap();
-
-        // Wait for background persistence to complete before reading the file
-        testdb.wait_persisted();
-
-        let rh = testdb.root_hash().unwrap();
-
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .append(false)
-            .truncate(false)
-            .open(testdb.path().join(crate::manager::DB_FILE_NAME))
-            .unwrap();
-
-        let mut version = [0_u8; 16];
-        file.read_exact_at(&mut version, 0).unwrap();
-        assert_eq!(&version, b"firewood-v1-hfix");
-
-        // overwrite the magic string to simulate an older version
-        file.write_all_at(b"firewood 0.0.18\0", 0).unwrap();
-        drop(file);
-
-        let testdb = testdb.reopen();
-
-        assert_eq!(rh, testdb.root_hash().unwrap());
+        assert!(Db::<H>::new(db.path(), DbConfig::builder().build()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[hash_mode]

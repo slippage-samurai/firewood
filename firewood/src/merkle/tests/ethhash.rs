@@ -706,74 +706,8 @@ fn test_range_proof_accounts_have_computed_storage_root() {
     }
 }
 
-/// Find `value_bytes` in the raw [`MemStore`] and overwrite it with `replacement`.
-/// The two slices must be the same length. Returns the number of occurrences
-/// replaced.
-///
-/// This is used to simulate legacy databases that stored zeroed hashes inside
-/// the RLP-encoded account values. We search for the full serialized value
-/// (not just the 32-byte hash) so we won't accidentally corrupt unrelated
-/// node hashes or structural data in the [`MemStore`].
-fn clobber_value_in_memstore(
-    storage: &firewood_storage::MemStore,
-    value_bytes: &[u8],
-    replacement: &[u8],
-) -> usize {
-    use std::io::Read;
-
-    use firewood_storage::ReadableStorage;
-    use firewood_storage::WritableStorage;
-    assert_eq!(value_bytes.len(), replacement.len());
-
-    let mut buf = Vec::new();
-    storage
-        .stream_from(0)
-        .unwrap()
-        .read_to_end(&mut buf)
-        .unwrap();
-
-    let len = value_bytes.len();
-    let mut count = 0;
-    for offset in 0..buf.len().saturating_sub(len.saturating_sub(1)) {
-        #[expect(clippy::arithmetic_side_effects)]
-        if buf.get(offset..offset + len) == Some(value_bytes) {
-            storage.write(offset as u64, replacement).unwrap();
-            count += 1;
-        }
-    }
-    count
-}
-
-/// Given an RLP-encoded account value, return a copy with field 2 (storageRoot)
-/// replaced by the given 32-byte value.
-fn zero_storage_root_in_rlp(value: &[u8], replacement: &[u8; 32]) -> Vec<u8> {
-    let list: Vec<Vec<u8>> = rlp::Rlp::new(value).as_list().unwrap();
-    assert!(list.len() >= 3);
-
-    let mut rlp = rlp::RlpStream::new_list(list.len());
-    for (i, item) in list.iter().enumerate() {
-        if i == 2 {
-            rlp.append(&replacement.as_slice());
-        } else {
-            rlp.append(item);
-        }
-    }
-    rlp.out().to_vec()
-}
-
-/// Simulate a pre-fix database: after committing normally (which computes the
-/// correct storageRoot), clobber the persisted storageRoot bytes back to zeros
-/// in the raw [`MemStore`]. This replicates what old databases look like — correct
-/// root hash, but stale zeros in the stored account values.
-///
-/// Then generate a range proof and verify it still passes. The proof-time fix
-/// in `ProofNode::from_path_item` should detect the zeros and recompute the
-/// correct storageRoot from the node's children.
 #[test]
-fn test_range_proof_fixes_legacy_zeroed_storage_root() {
-    use firewood_storage::WritableStorage;
-
-    use crate::RangeProof;
+fn range_proof_uses_persisted_storage_roots_after_reopen() {
     type BoxedAccounts = Box<[(Box<[u8]>, Box<[u8]>)]>;
 
     let dummy_storage_root = [0u8; 32];
@@ -809,77 +743,13 @@ fn test_range_proof_fixes_legacy_zeroed_storage_root() {
     let (merkle, _header) = init_merkle_with_header(items);
     let root_hash = merkle.nodestore().root_hash().unwrap();
 
-    // ── Phase 1: generate a correct range proof to learn the real storageRoot values ──
-    let start_proof = merkle.prove(left_key.as_ref()).unwrap();
-    let end_proof = merkle.prove(right_key.as_ref()).unwrap();
-    let key_values: BoxedAccounts = accounts
-        .iter()
-        .map(|(k, _)| {
-            let val = merkle
-                .get_value(k.as_ref())
-                .unwrap()
-                .expect("account key should exist");
-            (k.to_vec().into_boxed_slice(), val)
-        })
-        .collect();
-
-    let range_proof = RangeProof::new(start_proof, end_proof, key_values, EthHash::ALGORITHM);
-    verify_range_proof(
-        Some(left_key.as_ref()),
-        Some(right_key.as_ref()),
-        &root_hash,
-        &range_proof,
-    )
-    .unwrap();
-
-    // ── Phase 2: clobber account values in the MemStore ──
-    //
-    // For each account, find its full RLP-encoded value in the raw storage
-    // and replace it with a copy where the storageRoot field is zeroed.
-    // This surgically targets only the value bytes, avoiding collateral
-    // damage to node hashes. Then re-open so all reads come from disk.
     let storage = merkle.nodestore().storage().clone();
-    for (k, _) in &*accounts {
-        let stored = merkle.get_value(k.as_ref()).unwrap().unwrap();
-        let zeroed = zero_storage_root_in_rlp(&stored, &dummy_storage_root);
-        let replaced = clobber_value_in_memstore(&storage, &stored, &zeroed);
-        assert_eq!(
-            replaced,
-            1,
-            "expected exactly one occurrence of account value in MemStore for key {:02x?}",
-            k.as_ref(),
-        );
-    }
-
-    // Overwrite the version string to simulate a pre-hfix database.
-    // The old version lacks the persisted storageRoot fix, so the iterator
-    // and proof-node paths must recompute the correct values.
-    storage.write(0, b"firewood-v1\0\0\0\0\0").unwrap();
-
-    // Re-read the header from the clobbered storage so the version matches.
+    drop(merkle);
     let header = NodeStoreHeader::read_from_storage(&*storage, EthHash::ALGORITHM).unwrap();
-
-    // Re-open from the clobbered MemStore so all reads come from disk.
+    assert!(!header.must_recompute_storage_hash());
     let reopened: NodeStore<Committed, _, EthHash> =
         NodeStore::open(&header, storage, DeletedNodeTracking::Enabled).unwrap();
     let merkle = Merkle::from(reopened);
-
-    // Sanity check: the stored values now contain dummy zeros.
-    for (k, _) in &*accounts {
-        let stored = merkle.get_value(k.as_ref()).unwrap().unwrap();
-        let list: Vec<Vec<u8>> = rlp::Rlp::new(&stored).as_list().unwrap();
-        assert_eq!(
-            list[2].as_slice(),
-            &dummy_storage_root,
-            "stored value should now have zeroed storageRoot",
-        );
-    }
-
-    // ── Phase 3: generate a range proof from the legacy-style database ──
-    // Use the real range_proof() API which collects key_values via the
-    // iterator — that's where the fix applies. The proof should verify
-    // against the original root hash because both ProofNode construction
-    // and the iterator now recompute the correct storageRoot.
     let range_proof = merkle
         .range_proof(Some(left_key.as_ref()), Some(right_key.as_ref()), None)
         .unwrap();

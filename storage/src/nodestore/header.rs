@@ -42,26 +42,9 @@ use crate::logger::trace;
 /// A tuple indicating the address and hash of a node (the root node).
 pub type RootNodeInfo = (LinearAddress, TrieHash);
 
-/// Can be used by filesystem tooling such as "file" to identify the version of
-/// firewood used to create this `NodeStore` file.
-///
-/// From firewood v0.0.4 to sometime between v0.0.18, the 16 bytes "firewood 0.0.x"
-/// followed by enought NUL bytes to pad to 16 bytes. Between v0.0.18 and v0.1.0,
-/// the string was change to the literal "firewood-v1" plus padding. The version
-/// number in the string will stay fixed at `v1` and will be updated independently
-/// from the package version in the event of a major data format change.
-///
-/// The firewood version information stored is now stored in a different
-/// location in the header. The fixed string prevents issues where the version
-/// string length may overflow the allocated space truncating the string and
-/// losing relevant information.
-///
-/// Validation will continue to accept the old format for compatibility with
-/// existing databases. This change is purely cosmetic and does not affect any
-/// other functionality or data structures.
-///
-/// When a major data format is changed, this string should be updated to
-/// indicate the new major version.
+/// On-disk format identifier, independent of the crate release. The pack
+/// classes expand the free-list table and move the following fields, so the
+/// stock header cannot be interpreted as a packed database or vice versa.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Zeroable, Pod)]
 #[repr(transparent)]
 pub struct Version {
@@ -71,8 +54,9 @@ pub struct Version {
 impl Version {
     /// Construct a [`Version`] instance for the current build of firewood.
     pub const fn new() -> Self {
-        // NB: const block prevents indexing into the array at runtime
-        const { Self::VALID_V1_VERSIONS[0] }
+        Self {
+            bytes: *b"firewood-9000-v1",
+        }
     }
 
     /// Validates that the version identifier is valid and compatible with the current
@@ -83,7 +67,7 @@ impl Version {
     /// Returns an error if the version is not recognized as one of the known
     /// valid versions.
     pub fn validate(self) -> Result<(), Error> {
-        if Self::VALID_V1_VERSIONS.contains(&self) {
+        if self == Self::new() {
             debug!("Database version {:?} is valid.", self.as_str());
             Ok(())
         } else {
@@ -110,47 +94,13 @@ impl Version {
     }
 
     const fn has_extended_header_fields(self) -> bool {
-        // Check against both the current and previous version strings
-        self.as_u128() == const { Self::VALID_V1_VERSIONS[0].as_u128() }
-            || self.as_u128() == const { Self::VALID_V1_VERSIONS[1].as_u128() }
+        self.as_u128() == Self::new().as_u128()
     }
 
-    /// Returns `true` if databases written by this version need their account
-    /// storage-root hashes recomputed at proof-generation time.
-    ///
-    /// The `firewood-v1-hfix` version persists correct storageRoot values
-    /// during hashing, so recomputation is not needed. All older versions
-    /// require it.
+    /// Packed databases persist the corrected account storage root.
     pub const fn must_recompute_storage_hash(self) -> bool {
-        self.as_u128() != const { Self::VALID_V1_VERSIONS[0].as_u128() }
+        !self.has_extended_header_fields()
     }
-
-    const fn from_static(bytes: &'static [u8; 16]) -> Self {
-        Self { bytes: *bytes }
-    }
-
-    /// After making the version a static string, there is no need to use semver
-    /// to parse the valid version strings since there are a finite set of valid
-    /// strings.
-    const VALID_V1_VERSIONS: [Version; 17] = [
-        Version::from_static(b"firewood-v1-hfix"),
-        Version::from_static(b"firewood-v1\0\0\0\0\0"),
-        Version::from_static(b"firewood 0.0.18\0"),
-        Version::from_static(b"firewood 0.0.17\0"),
-        Version::from_static(b"firewood 0.0.16\0"),
-        Version::from_static(b"firewood 0.0.15\0"),
-        Version::from_static(b"firewood 0.0.14\0"),
-        Version::from_static(b"firewood 0.0.13\0"),
-        Version::from_static(b"firewood 0.0.12\0"),
-        Version::from_static(b"firewood 0.0.11\0"),
-        Version::from_static(b"firewood 0.0.10\0"),
-        Version::from_static(b"firewood 0.0.9\0\0"),
-        Version::from_static(b"firewood 0.0.8\0\0"),
-        Version::from_static(b"firewood 0.0.7\0\0"),
-        Version::from_static(b"firewood 0.0.6\0\0"),
-        Version::from_static(b"firewood 0.0.5\0\0"),
-        Version::from_static(b"firewood 0.0.4\0\0"),
-    ];
 }
 
 impl Default for Version {
@@ -264,14 +214,6 @@ impl GitDescribe {
 
 /// Persisted metadata for a `NodeStore`.
 /// The [`NodeStoreHeader`] is at the start of the `ReadableStorage`.
-///
-/// `root_hash`, `cargo_version` and `git_describe` were added between v0.0.18
-/// and v0.1.0. If `version` is not equal to `firewood-v1`, this field may contain
-/// "uninitialized" data and must be ignored. Uninitialized data in this context
-/// means whatever the filesystem returns when reading from the sparse region of
-/// the file where there previously was no data written. This does not mean
-/// uninitialized memory with respect to memory safety, but does mean that the
-/// data may be garbage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Zeroable, Pod)]
 #[repr(C)]
 pub struct NodeStoreHeader {
@@ -310,8 +252,7 @@ pub struct NodeStoreHeader {
     /// The cargo version used to create this database.
     ///
     /// This is the value of the `CARGO_PKG_VERSION` environment variable set by
-    /// cargo at build time. It is guaranteed to always be set if `version` is
-    /// equal to `firewood-v1`.
+    /// cargo at build time.
     ///
     /// The field is padded to 32 bytes with null bytes.
     cargo_version: CargoVersion,
@@ -329,10 +270,6 @@ pub struct NodeStoreHeader {
     /// The field is padded to 64 bytes with null bytes.
     ///
     /// Example: `v0.0.18-31-ga6909f32f-modified`
-    ///
-    /// This field was added between v0.0.18 and v0.1.0. If `version` is not
-    /// equal to `firewood-v1`, this field may contain uninitialized data and
-    /// must be ignored.
     git_describe: GitDescribe,
 }
 
@@ -356,6 +293,16 @@ impl NodeStoreHeader {
         storage: &S,
         expected_node_hash_algorithm: NodeHashAlgorithm,
     ) -> Result<Self, crate::FileIoError> {
+        // The revision manager treats UnexpectedEof as a new database. A short,
+        // nonempty file may still contain a complete header from a stock build.
+        let size = storage.size()?;
+        if size != 0 && size < size_of::<Self>() as u64 {
+            return Err(storage.file_io_error(
+                invalid_data("incompatible or truncated Firewood 9000 header"),
+                0,
+                Some("NodeStoreHeader::read_from_storage".to_owned()),
+            ));
+        }
         let mut this = bytemuck::zeroed::<Self>();
         storage
             .stream_from(0)?
@@ -363,7 +310,7 @@ impl NodeStoreHeader {
             .map_err(|e| {
                 storage.file_io_error(e, 0, Some("NodeStoreHeader::read_from_storage".to_owned()))
             })?;
-        this.validate(expected_node_hash_algorithm, storage.size()?)
+        this.validate(expected_node_hash_algorithm, size)
             .map_err(|e| {
                 storage.file_io_error(e, 0, Some("NodeStoreHeader::validate".to_owned()))
             })?;
@@ -395,6 +342,9 @@ impl NodeStoreHeader {
             .map_err(|e| {
                 crate::FileIoError::new(e, Some(path.to_path_buf()), 0, Some(context.to_owned()))
             })?;
+        header.version.validate().map_err(|e| {
+            crate::FileIoError::new(e, Some(path.to_path_buf()), 0, Some(context.to_owned()))
+        })?;
         header.node_hash_algorithm().map_err(|e| {
             crate::FileIoError::new(
                 e,
@@ -762,25 +712,24 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
 
-    #[test_case(*b"firewood-v1-hfix", false; "current")]
-    #[test_case(*b"firewood-v1\0\0\0\0\0", true; "previous")]
-    #[test_case(*b"firewood 0.0.18\0", true; "legacy")]
-    fn read_from_storage_version_requires_recomputation(bytes: [u8; 16], recompute: bool) {
+    #[test_case(*b"firewood-v1-hfix"; "v1 hfix")]
+    #[test_case(*b"firewood-v1\0\0\0\0\0"; "v1")]
+    #[test_case(*b"firewood 0.0.18\0"; "legacy")]
+    fn read_from_storage_rejects_stock_versions(bytes: [u8; 16]) {
         let mut header = NodeStoreHeader::new(NodeHashAlgorithm::MerkleDB);
         header.version = Version { bytes };
-        let storage = MemStore::new(bytemuck::bytes_of(&header).to_vec());
-        let header =
-            NodeStoreHeader::read_from_storage(&storage, NodeHashAlgorithm::MerkleDB).unwrap();
-
-        assert_eq!(header.must_recompute_storage_hash(), recompute);
+        for data in [bytemuck::bytes_of(&header), bytes.as_slice()] {
+            let storage = MemStore::new(data.to_vec());
+            let err = NodeStoreHeader::read_from_storage(&storage, NodeHashAlgorithm::MerkleDB)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
     }
 
-    #[test_case(*b"firewood-v1-hfix", true; "current")]
-    #[test_case(*b"firewood-v1\0\0\0\0\0", true; "previous")]
-    #[test_case(*b"firewood 0.0.18\0", false; "legacy")]
-    fn read_from_storage_root_hash_depends_on_version_and_address(bytes: [u8; 16], extended: bool) {
+    #[test]
+    fn read_from_storage_root_hash_depends_on_address() {
         let mut header = NodeStoreHeader::new(NodeHashAlgorithm::MerkleDB);
-        header.version = Version { bytes };
+        assert!(!header.must_recompute_storage_hash());
         let hash = TrieHash::from([42; 32]);
         header.set_root_location(Some((
             LinearAddress::new(NodeStoreHeader::SIZE).unwrap(),
@@ -790,7 +739,7 @@ mod tests {
         let mut header =
             NodeStoreHeader::read_from_storage(&storage, NodeHashAlgorithm::MerkleDB).unwrap();
 
-        assert_eq!(header.root_hash(), extended.then_some(hash));
+        assert_eq!(header.root_hash(), Some(hash));
         header.set_root_location(None);
         assert_eq!(header.root_hash(), None);
     }

@@ -7,9 +7,11 @@
 //! linear storage, implementing a malloc-like free space management system.
 //!
 //! ### Area Sizes
-//! Storage is divided into 23 predefined area sizes from 16 bytes to 16MB:
+//! Ordinary nodes have 23 size classes from 16 bytes to 16MB:
 //! - Small sizes (16, 32, 64, 96, 128, 256, 512, 768, 1024 bytes) for common nodes
 //! - Power-of-two larger sizes (2KB, 4KB, 8KB, ..., 16MB) for larger data
+//!
+//! Packed subtrees have independent classes from 64 bytes to 16 KiB.
 //!
 //! ### Storage Format
 //! Each stored area follows this layout:
@@ -53,16 +55,21 @@ const fn var_int_max_size<VI>() -> usize {
     const { (size_of::<VI>() * 8 + 7) / 7 }
 }
 
-/// Heads of the free lists for each area size.
+// A fixed power of two keeps the header layout independent of minor table
+// changes and implements bytemuck's Pod without extra dependency features.
+const HEAD_SLOTS: usize = 64;
+const _: () = assert!(AreaIndex::NUM_AREA_SIZES <= HEAD_SLOTS);
+
+/// One head per physical class. Unassigned slots stay zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Zeroable, Pod)]
 #[repr(transparent)]
-pub struct FreeLists([Option<LinearAddress>; AreaIndex::NUM_AREA_SIZES]);
+pub struct FreeLists([Option<LinearAddress>; HEAD_SLOTS]);
 
 impl FreeLists {
     /// Creates a new [`FreeLists`] with all heads set to `None`.
     #[must_use]
     pub const fn new() -> Self {
-        Self([const { None }; AreaIndex::NUM_AREA_SIZES])
+        Self([const { None }; HEAD_SLOTS])
     }
 
     /// Returns a mutable reference to the free list head for `index`.
@@ -393,7 +400,22 @@ impl<'a, S: ReadableStorage> NodeAllocator<'a, S> {
         node: &[u8],
     ) -> Result<(LinearAddress, AreaIndex), FileIoError> {
         let stored_area_size = node.len() as u64;
-        let area_index = AreaIndex::from_size(stored_area_size).map_err(|e| {
+        let area_index = match node.first().copied().and_then(AreaIndex::new) {
+            Some(index) if index.is_pack() => {
+                AreaIndex::for_pack(stored_area_size).and_then(|class| {
+                    if class == index {
+                        Ok(class)
+                    } else {
+                        Err(Error::new(
+                            ErrorKind::InvalidData,
+                            "incorrect pack area index",
+                        ))
+                    }
+                })
+            }
+            _ => AreaIndex::from_size(stored_area_size),
+        }
+        .map_err(|e| {
             self.storage
                 .file_io_error(e, 0, Some("allocate_node".to_owned()))
         })?;
@@ -737,7 +759,10 @@ pub mod test_utils {
         nodestore.storage.write(offset, &stored_area_bytes).unwrap();
     }
 
-    // Helper function to write the NodeStoreHeader and return it
+    #[expect(
+        clippy::large_types_passed_by_value,
+        reason = "the test constructs a header containing the entire table"
+    )]
     pub fn test_write_header<H: HashMode, S: WritableStorage>(
         nodestore: &NodeStore<Committed, S, H>,
         size: u64,
@@ -1134,6 +1159,42 @@ mod tests {
         assert_eq!(info.kind, AreaKind::Node);
         assert_eq!(info.index.size(), node_area_size);
         assert_eq!(info.size, node_area_size);
+    }
+
+    #[test]
+    fn pack_reuses_only_its_own_free_list_after_reopen() {
+        let storage = MemStore::new(Vec::new());
+        let mut header = NodeStoreHeader::new(EthHash::ALGORITHM);
+        let class = AreaIndex::for_pack(64).unwrap();
+        let mut record = [0; 64];
+        record[0] = class.get();
+        let mut alloc = NodeAllocator::new(&storage, &mut header);
+        let (address, used) = alloc.allocate_node(&record).unwrap();
+        assert_eq!(class, used);
+        storage.write(address.get(), &record).unwrap();
+        alloc.delete_node(address.into()).unwrap();
+        header.flush_to(&storage).unwrap();
+
+        let mut reopened =
+            NodeStoreHeader::read_from_storage(&storage, EthHash::ALGORITHM).unwrap();
+        let mut alloc = NodeAllocator::new(&storage, &mut reopened);
+        let (other, node) = alloc.allocate_node(&[0; 64]).unwrap();
+        assert_eq!(node.size(), class.size());
+        assert!(!node.is_pack());
+        assert_ne!(address, other);
+        assert_eq!(alloc.allocate_node(&record).unwrap(), (address, class));
+        assert!(reopened.free_lists()[class].is_none());
+    }
+
+    #[test]
+    fn malformed_pack_cannot_consume_a_smaller_class() {
+        let storage = MemStore::new(Vec::new());
+        let mut header = NodeStoreHeader::new(EthHash::ALGORITHM);
+        let class = AreaIndex::for_pack(64).unwrap();
+        let mut alloc = NodeAllocator::new(&storage, &mut header);
+        let error = alloc.allocate_node(&[class.get(); 65]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(header.size(), NodeStoreHeader::SIZE);
     }
 
     #[test]
