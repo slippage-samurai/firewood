@@ -60,6 +60,18 @@ pub struct RootStore<H> {
 }
 
 impl<H: HashMode> RootStore<H> {
+    /// Check the archive setting before creating or truncating any database files.
+    ///
+    /// # Errors
+    ///
+    /// Ethereum packs are only supported for live state.
+    pub fn validate_hash_mode() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if H::ALGORITHM.is_ethereum() {
+            return Err("Ethereum mode does not support archival storage".into());
+        }
+        Ok(())
+    }
+
     /// Creates or opens an instance of `RootStore`
     ///
     /// # Arguments
@@ -70,12 +82,13 @@ impl<H: HashMode> RootStore<H> {
     ///
     /// # Errors
     ///
-    /// Returns the raw underlying database error if any
+    /// Returns an error for Ethereum mode or a failure opening the store.
     pub fn new<P: AsRef<Path>>(
         path: P,
         storage: Arc<FileBacked>,
         truncate: bool,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::validate_hash_mode()?;
         let keyspace = Config::new(path).open()?;
 
         if truncate {
@@ -201,8 +214,6 @@ mod tests {
     use std::num::NonZero;
     use std::sync::Arc;
 
-    use firewood_macros::hash_mode;
-
     use super::*;
     use crate::CacheReadStrategy;
     use crate::EthHash;
@@ -210,15 +221,10 @@ mod tests {
     use crate::linear::filebacked::FileBacked;
     use crate::nodestore::NodeStore;
 
-    #[hash_mode]
-    #[test]
-    fn test_cache_hit<H: HashMode>() {
-        let tmpdir = tempfile::tempdir().unwrap();
-
-        let db_path = tmpdir.as_ref().join("testdb");
-        let file_backed = Arc::new(
+    fn storage(tmpdir: &tempfile::TempDir) -> Arc<FileBacked> {
+        Arc::new(
             FileBacked::new(
-                db_path,
+                tmpdir.path().join("testdb"),
                 NonZero::new(1024).unwrap(),
                 NonZero::new(1024).unwrap(),
                 false,
@@ -226,15 +232,35 @@ mod tests {
                 CacheReadStrategy::WritesOnly,
             )
             .unwrap(),
-        );
+        )
+    }
 
-        let root_store_dir = tmpdir.as_ref().join("root_store");
-        let root_store: RootStore<H> =
-            RootStore::new(root_store_dir, file_backed.clone(), false).unwrap();
+    #[test]
+    fn reject_ethereum_root_store_before_open() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let path = tmpdir.path().join("root_store");
+        let err = RootStore::<EthHash>::new(&path, storage(&tmpdir), true).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Ethereum mode does not support archival storage"
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_cache_hit() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let file_backed = storage(&tmpdir);
+        let root_store = RootStore::<MerkleDbHash>::new(
+            tmpdir.path().join("root_store"),
+            file_backed.clone(),
+            false,
+        )
+        .unwrap();
 
         // Create a revision to cache. `RootStore` implies archival mode,
         // where deleted nodes are never tracked.
-        let revision: CommittedRevision<H> = Arc::new(NodeStore::new_empty_committed(
+        let revision: CommittedRevision<MerkleDbHash> = Arc::new(NodeStore::new_empty_committed(
             file_backed.clone(),
             DeletedNodeTracking::Disabled,
         ));
@@ -252,27 +278,15 @@ mod tests {
         assert!(Arc::ptr_eq(&revision, &retrieved_revision));
     }
 
-    #[hash_mode]
     #[test]
-    fn test_nonexistent_revision<H: HashMode>() {
+    fn test_nonexistent_revision() {
         let tmpdir = tempfile::tempdir().unwrap();
-
-        let db_path = tmpdir.as_ref().join("testdb");
-        let file_backed = Arc::new(
-            FileBacked::new(
-                db_path,
-                NonZero::new(1024).unwrap(),
-                NonZero::new(1024).unwrap(),
-                false,
-                true,
-                CacheReadStrategy::WritesOnly,
-            )
-            .unwrap(),
-        );
-
-        let root_store_dir = tmpdir.as_ref().join("root_store");
-        let root_store: RootStore<H> =
-            RootStore::new(root_store_dir, file_backed.clone(), false).unwrap();
+        let root_store = RootStore::<MerkleDbHash>::new(
+            tmpdir.path().join("root_store"),
+            storage(&tmpdir),
+            false,
+        )
+        .unwrap();
 
         // Try to get a hash that doesn't exist in the cache nor in the underlying datastore.
         let nonexistent_hash = TrieHash::from_bytes([1; 32]);

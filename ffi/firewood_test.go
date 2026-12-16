@@ -1330,6 +1330,14 @@ func TestFjallStore(t *testing.T) {
 		WithRootStore(),
 		WithRevisions(5),
 	)
+	if selectedHashMode == ethhashKey {
+		r.ErrorContains(err, "Ethereum mode does not support archival storage")
+		r.Nil(db)
+		files, err := os.ReadDir(dbDir)
+		r.NoError(err)
+		r.Empty(files)
+		return
+	}
 	r.NoError(err)
 
 	// Create and commit 10 proposals

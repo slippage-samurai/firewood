@@ -212,7 +212,8 @@ func WithReadCacheStrategy(strategy CacheStrategy) Option {
 	}
 }
 
-// WithRootStore defines whether to enable storing all historical revisions on disk.
+// WithRootStore enables storing all historical revisions on disk for MerkleDB.
+// Opening an Ethereum database with this option returns an error.
 // When set, historical revisions will be persisted to disk even after being
 // removed from memory (based on the Revisions limit).
 // Default: false

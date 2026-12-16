@@ -116,7 +116,7 @@ pub struct ConfigManager {
     /// existing contents will be lost.
     #[builder(default = false)]
     pub truncate: bool,
-    /// Whether to enable `RootStore`.
+    /// Whether to enable `RootStore` (MerkleDB only).
     #[builder(default = false)]
     pub root_store: bool,
     /// Revision manager configuration.
@@ -205,6 +205,10 @@ pub(crate) enum RevisionManagerError {
 
 impl<H: HashMode> RevisionManager<H> {
     pub fn new(config: ConfigManager) -> Result<Self, RevisionManagerError> {
+        if config.root_store {
+            RootStore::<H>::validate_hash_mode().map_err(RevisionManagerError::RootStoreError)?;
+        }
+
         let max_persistence_gap = config.manager.max_persistence_gap.get();
         if (config.manager.max_revisions as u64) <= max_persistence_gap {
             return Err(RevisionManagerError::InsufficientRevisions {
@@ -1066,28 +1070,16 @@ mod tests {
         );
     }
 
-    #[hash_mode]
     #[test]
-    fn test_fjall_directory_when_root_store_enabled<H: HashMode>() {
-        // Create a temporary directory for the database
+    fn test_fjall_directory_when_root_store_enabled() {
         let db_dir = tempfile::tempdir().unwrap();
-        let db_path = db_dir.as_ref().to_path_buf();
-
-        // Create a database with root_store enabled
         let config = ConfigManager::builder()
-            .root_dir(db_path.clone())
-            .create(true)
+            .root_dir(db_dir.path().to_path_buf())
             .root_store(true)
             .build();
 
-        let _manager = RevisionManager::<H>::new(config).unwrap();
-
-        // Verify that the root_store directory DOES exist
-        let root_store_dir = db_path.join("root_store");
-        assert!(
-            root_store_dir.exists(),
-            "root_store directory should be created when root_store is enabled"
-        );
+        let _manager = RevisionManager::<MerkleDbHash>::new(config).unwrap();
+        assert!(db_dir.path().join("root_store").is_dir());
     }
 
     #[hash_mode]

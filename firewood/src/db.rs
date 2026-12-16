@@ -152,7 +152,7 @@ pub struct DbConfig {
     // TODO(bernard-avalabs): Experimentally determine the right value for BatchSize.
     #[builder(default = UseParallel::BatchSize(8))]
     pub use_parallel: UseParallel,
-    /// Whether to enable `RootStore`.
+    /// Whether to enable `RootStore` (MerkleDB only).
     #[builder(default = false)]
     pub root_store: bool,
 }
@@ -2446,12 +2446,30 @@ mod test {
         });
     }
 
+    #[test]
+    fn test_ethereum_root_store_rejected_before_create_or_truncate() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let path = tmpdir.path().join("db");
+        let cfg = DbConfig::builder().root_store(true).truncate(true).build();
+        let err = Db::<EthHash>::new(&path, cfg.clone()).unwrap_err();
+        assert!(matches!(err, api::Error::RootStoreError(_)));
+        assert!(!path.exists());
+
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join(crate::manager::DB_FILE_NAME);
+        std::fs::write(&file, b"existing data").unwrap();
+        let err = Db::<EthHash>::new(&path, cfg).unwrap_err();
+        assert!(matches!(err, api::Error::RootStoreError(_)));
+        assert_eq!(std::fs::read(file).unwrap(), b"existing data");
+        assert!(!path.join("root_store").exists());
+    }
+
     /// Verifies that after reopening the database, an older revision can still
     /// be retrieved via the root store.
-    #[hash_mode]
     #[test]
-    fn test_resurrect_unpersisted_root<H: HashMode>() {
-        let db = TestDb::<H>::new_with_config(DbConfig::builder().root_store(true).build());
+    fn test_resurrect_unpersisted_root() {
+        let db =
+            TestDb::<MerkleDbHash>::new_with_config(DbConfig::builder().root_store(true).build());
 
         // First, create a revision to retrieve
         let key = b"key";
@@ -2488,10 +2506,10 @@ mod test {
     }
 
     /// Verifies that persisted revisions are still accessible when reopening the database.
-    #[hash_mode]
     #[test]
-    fn test_root_store<H: HashMode>() {
-        let db = TestDb::<H>::new_with_config(DbConfig::builder().root_store(true).build());
+    fn test_root_store() {
+        let db =
+            TestDb::<MerkleDbHash>::new_with_config(DbConfig::builder().root_store(true).build());
 
         // First, create a revision to retrieve
         let key = b"key";
@@ -2522,10 +2540,10 @@ mod test {
 
     /// Verifies that proposals skip building the future-delete log when
     /// archival mode is enabled, since it is never consumed.
-    #[hash_mode]
     #[test]
-    fn test_no_fdl_when_root_store_enabled<H: HashMode>() {
-        let db = TestDb::<H>::new_with_config(DbConfig::builder().root_store(true).build());
+    fn test_no_fdl_when_root_store_enabled() {
+        let db =
+            TestDb::<MerkleDbHash>::new_with_config(DbConfig::builder().root_store(true).build());
 
         let key = b"key";
         let batch = vec![BatchOp::Put {
@@ -2573,25 +2591,24 @@ mod test {
         );
     }
 
-    #[hash_mode]
     #[test]
-    fn test_rootstore_empty_db_reopen<H: HashMode>() {
-        let db = TestDb::<H>::new_with_config(DbConfig::builder().root_store(true).build());
+    fn test_rootstore_empty_db_reopen() {
+        let db =
+            TestDb::<MerkleDbHash>::new_with_config(DbConfig::builder().root_store(true).build());
 
         db.reopen();
     }
 
     /// Verifies that revisions exceeding the in-memory limit can still be retrieved.
-    #[hash_mode]
     #[test]
-    fn test_root_store_with_capped_max_revisions<H: HashMode>() {
+    fn test_root_store_with_capped_max_revisions() {
         const NUM_REVISIONS: usize = 10;
 
         let dbconfig = DbConfig::builder()
             .manager(RevisionManagerConfig::builder().max_revisions(5).build())
             .root_store(true)
             .build();
-        let db = TestDb::<H>::new_with_config(dbconfig);
+        let db = TestDb::<MerkleDbHash>::new_with_config(dbconfig);
 
         // Create and commit 10 proposals
         let key = b"root_store";
@@ -2626,10 +2643,9 @@ mod test {
     }
 
     /// Verifies that `RootStore` is truncated as well if we truncate the database.
-    #[hash_mode]
     #[test]
-    fn test_root_store_truncation<H: HashMode>() {
-        let db = TestDb::<H>::new_with_config(
+    fn test_root_store_truncation() {
+        let db = TestDb::<MerkleDbHash>::new_with_config(
             DbConfig::builder().root_store(true).truncate(true).build(),
         );
 
@@ -2872,9 +2888,8 @@ mod test {
         assert_eq!(last_committed_hash, H::default_root_hash());
     }
 
-    #[hash_mode]
     #[test]
-    fn test_deferred_persistence_root_store<H: HashMode>() {
+    fn test_deferred_persistence_root_store() {
         const NUM_COMMITS: usize = 20;
         const MAX_PERSISTENCE_GAP: NonZeroU64 = nonzero!(10u64);
         const MAX_REVISIONS: usize = MAX_PERSISTENCE_GAP.get() as usize + 1;
@@ -2889,7 +2904,7 @@ mod test {
             .root_store(true)
             .build();
 
-        let db = TestDb::<H>::new_with_config(dbcfg);
+        let db = TestDb::<MerkleDbHash>::new_with_config(dbcfg);
 
         let mut root_hashes = Vec::new();
 
@@ -2948,7 +2963,7 @@ mod test {
                     .max_persistence_gap(MAX_PERSISTENCE_GAP)
                     .build(),
             )
-            .root_store(true)
+            .root_store(!H::ALGORITHM.is_ethereum())
             .build();
 
         let db = TestDb::<H>::new_with_config(dbcfg);
@@ -2977,6 +2992,11 @@ mod test {
             })
             .count();
 
+        if H::ALGORITHM.is_ethereum() {
+            assert_eq!(persisted_count, 1);
+            assert_eq!(db.root_hash().as_ref(), root_hashes.last());
+            return;
+        }
         assert!(
             persisted_count > 0 && persisted_count <= 2,
             "Expected at most 2 persisted revisions, but found {persisted_count}"
