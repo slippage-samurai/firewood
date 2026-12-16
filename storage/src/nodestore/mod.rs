@@ -1572,24 +1572,27 @@ impl<T, S: ReadableStorage, H: HashMode> NodeStore<T, S, H> {
     fn lookup_area(&self, addr: LinearAddress, key: &[u8]) -> Result<crate::Lookup, FileIoError> {
         if let Some(result) = self
             .storage
-            .with_mapped_bytes(addr, crate::pack::LIMIT, |bytes| {
+            .with_mapped_prefix(addr, crate::pack::LIMIT, |bytes| {
                 let (&tag, rest) = bytes
                     .split_first()
                     .ok_or_else(|| Error::other("missing area index"))?;
                 let idx = AreaIndex::try_from(tag)?;
-                if idx.is_pack() {
+                // The root and its hottest children often sit just before EOF.
+                // Borrow only what is available. A short mapping is enough for
+                // the encoded row even if alignment slack extends beyond EOF.
+                let size = idx.size() as usize;
+                let result = if idx.is_pack() {
                     crate::pack::lookup(bytes, key)
                 } else {
-                    if idx.size() > crate::pack::LIMIT as u64 {
-                        return Err(Error::from(std::io::ErrorKind::UnexpectedEof));
-                    }
-                    let used = idx.size() as usize;
-                    Node::lookup_ethereum(
-                        rest.get(..used.saturating_sub(1))
-                            .ok_or_else(|| Error::other("invalid area size"))?,
-                        key,
-                    )
+                    let data = rest.get(..size.saturating_sub(1)).unwrap_or(rest);
+                    Node::lookup_ethereum(data, key)
+                };
+                if result.is_err() && bytes.len() < size {
+                    // The record may straddle a mapping. Retry via the stream
+                    // before treating a short directory or hash as corruption.
+                    return Err(Error::from(std::io::ErrorKind::UnexpectedEof));
                 }
+                result
             })
         {
             match result {

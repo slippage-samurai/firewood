@@ -206,7 +206,7 @@ impl FileBacked {
 impl ReadableStorage for FileBacked {
     /// Keep the callback read-only. Writing or resizing this file while the
     /// same thread holds a mapped borrow could wait on its own range guard.
-    fn with_mapped_bytes<R>(
+    fn with_mapped_prefix<R>(
         &self,
         addr: LinearAddress,
         len: usize,
@@ -400,9 +400,9 @@ impl Read for PredictiveReader<'_> {
                 maps.read(&self.storage.fd, self.offset, self.buffer.len(), |bytes| {
                     #[expect(
                         clippy::disallowed_methods,
-                        reason = "the mapping supplies exactly the requested buffer length"
+                        reason = "the prefix fits the requested buffer and both slices have equal length"
                     )]
-                    self.buffer.copy_from_slice(bytes);
+                    self.buffer[..bytes.len()].copy_from_slice(bytes);
                     bytes.len()
                 })
             });
@@ -485,7 +485,7 @@ mod test {
         let fb = open(&tf, false).unwrap();
         let addr = LinearAddress::new(4096).unwrap();
         tf.as_file().write_all_at(b"old", addr.get()).unwrap();
-        let value = || fb.with_mapped_bytes(addr, 3, <[u8]>::to_vec);
+        let value = || fb.with_mapped_prefix(addr, 3, <[u8]>::to_vec);
         assert_eq!(value(), None);
         fb.lock().unwrap();
         assert_eq!(value().as_deref(), Some(b"old".as_slice()));
@@ -494,9 +494,12 @@ mod test {
             std::io::ErrorKind::WouldBlock
         );
         assert_eq!(value().as_deref(), Some(b"old".as_slice()));
-        assert_eq!(fb.with_mapped_bytes(addr, usize::MAX, |_| ()), None);
         assert_eq!(
-            fb.with_mapped_bytes(LinearAddress::new(16).unwrap(), 1, |_| ()),
+            fb.with_mapped_prefix(addr, usize::MAX, <[u8]>::len),
+            Some(3)
+        );
+        assert_eq!(
+            fb.with_mapped_prefix(LinearAddress::new(16).unwrap(), 1, |_| ()),
             None
         );
 
@@ -521,7 +524,7 @@ mod test {
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::sync_channel(0);
             let writer = &fb;
-            fb.with_mapped_bytes(addr, 4096, |old| {
+            fb.with_mapped_prefix(addr, 4096, |old| {
                 scope.spawn(move || {
                     tx.send(()).unwrap();
                     writer.write(addr.get(), &[7; 4096]).unwrap();
@@ -531,7 +534,7 @@ mod test {
             })
             .unwrap();
         });
-        fb.with_mapped_bytes(addr, 4096, |new| assert_eq!(new, &[7; 4096]))
+        fb.with_mapped_prefix(addr, 4096, |new| assert_eq!(new, &[7; 4096]))
             .unwrap();
     }
 
@@ -545,10 +548,10 @@ mod test {
         let end = LinearAddress::new(boundary).unwrap();
         let data = [42u8; 32];
         fb.write(start.get(), &data).unwrap();
-        assert_eq!(fb.with_mapped_bytes(start, 32, |_| ()), None);
+        assert_eq!(fb.with_mapped_prefix(start, 32, <[u8]>::len), Some(16));
         for addr in [start, end] {
             assert_eq!(
-                fb.with_mapped_bytes(addr, 16, <[u8]>::to_vec),
+                fb.with_mapped_prefix(addr, 16, <[u8]>::to_vec),
                 Some(vec![42; 16])
             );
         }
@@ -561,7 +564,7 @@ mod test {
 
         // A small new tail is readable before it is worth remapping.
         fb.write(boundary + 16, &data).unwrap();
-        assert_eq!(fb.with_mapped_bytes(end, 48, |_| ()), None);
+        assert_eq!(fb.with_mapped_prefix(end, 48, <[u8]>::len), Some(16));
         let mut from_tail = [0; 48];
         fb.stream_from(boundary)
             .unwrap()
@@ -570,7 +573,7 @@ mod test {
         assert_eq!(from_tail, [42; 48]);
         fb.write(boundary + (2 << 20), &data).unwrap();
         assert_eq!(
-            fb.with_mapped_bytes(end, 48, <[u8]>::to_vec),
+            fb.with_mapped_prefix(end, 48, <[u8]>::to_vec),
             Some(vec![42; 48])
         );
     }

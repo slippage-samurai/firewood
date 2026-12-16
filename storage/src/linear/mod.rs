@@ -155,8 +155,9 @@ impl ReadableNodeMode {
 
 /// Trait for readable storage.
 pub trait ReadableStorage: Debug + Sync + Send {
-    /// Borrow a stable range for one read, falling back to a stream if unmapped.
-    fn with_mapped_bytes<R>(
+    /// Borrow up to the requested bytes for one read. A segment boundary or
+    /// the current mapping's end can return a shorter nonempty prefix.
+    fn with_mapped_prefix<R>(
         &self,
         _addr: LinearAddress,
         _len: usize,

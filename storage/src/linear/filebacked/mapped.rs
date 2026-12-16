@@ -75,7 +75,8 @@ impl Mappings {
         let base = offset - offset % SEGMENT;
         let extent = dir.len.checked_sub(base)?.min(SEGMENT);
         let start = (offset % SEGMENT) as usize;
-        if start.checked_add(len)? > extent as usize {
+        let len = len.min((extent as usize).saturating_sub(start));
+        if len == 0 {
             return None;
         }
         let segment = dir.segments.get((base / SEGMENT) as usize)?.try_read()?;
