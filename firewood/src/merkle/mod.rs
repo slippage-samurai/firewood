@@ -37,6 +37,7 @@ use firewood_storage::HashableShunt;
 use firewood_storage::HashedNodeReader;
 use firewood_storage::ImmutableProposalNodeStore;
 use firewood_storage::LeafNode;
+use firewood_storage::Lookup;
 use firewood_storage::MaybePersistedNode;
 use firewood_storage::MemStore;
 use firewood_storage::MerkleDbHash;
@@ -1836,10 +1837,52 @@ impl<T: TrieReader> Merkle<T> {
     }
 
     pub(crate) fn get_value(&self, key: &[u8]) -> Result<Option<Value>, FileIoError> {
-        let Some(node) = self.get_node(key)? else {
+        if !self.nodestore.node_hash_algorithm().is_ethereum() {
+            return Ok(self.get_node(key)?.and_then(|n| n.value().map(Box::from)));
+        }
+        let Some(root) = self.nodestore.root_as_maybe_persisted_node() else {
             return Ok(None);
         };
-        Ok(node.value().map(|v| v.to_vec().into_boxed_slice()))
+        let path = Path::from_nibbles_iterator(NibblesIterator::new(key));
+        let mut suffix: &[u8] = &path;
+        let mut step = root.lookup(&self.nodestore, suffix)?;
+        loop {
+            step = match step {
+                Lookup::Value(value) => return Ok(value),
+                Lookup::Next(next, skip) => {
+                    let Some(rest) = suffix.get(skip..) else {
+                        return Ok(None);
+                    };
+                    suffix = rest;
+                    next.lookup(&self.nodestore, suffix)?
+                }
+                Lookup::Node(node) => {
+                    let Some(rest) = suffix.strip_prefix(&node.partial_path()[..]) else {
+                        return Ok(None);
+                    };
+                    let Some((&first, tail)) = rest.split_first() else {
+                        return Ok(node.value().map(Box::from));
+                    };
+                    let Node::Branch(branch) = &*node else {
+                        return Ok(None);
+                    };
+                    let Some(slot) = PathComponent::try_new(first) else {
+                        return Ok(None);
+                    };
+                    suffix = tail;
+                    match &branch.children[slot] {
+                        None => return Ok(None),
+                        Some(Child::Node(child)) => Lookup::Node(SharedNode::new(child.clone())),
+                        Some(Child::AddressWithHash(addr, _)) => {
+                            self.nodestore.read_for_lookup(*addr, suffix)?
+                        }
+                        Some(Child::MaybePersisted(child, _)) => {
+                            child.lookup(&self.nodestore, suffix)?
+                        }
+                    }
+                }
+            };
+        }
     }
 
     pub(crate) fn get_node(&self, key: &[u8]) -> Result<Option<SharedNode>, FileIoError> {

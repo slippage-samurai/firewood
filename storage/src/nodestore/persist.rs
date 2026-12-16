@@ -66,98 +66,60 @@ impl NodeStoreHeader {
 
 /// Iterator that returns unpersisted nodes in depth first order.
 ///
-/// This iterator assumes the root node is unpersisted and will return it as the
-/// last item. It looks at each node and traverses the children in depth first order.
-/// A stack of child iterators is maintained to properly handle nested branches.
+/// Visit physical children before parents so address fixups stay local.
 struct UnPersistedNodeIterator<'a, N> {
     store: &'a N,
-    stack: Vec<MaybePersistedNode>,
-    child_iter_stack: Vec<Box<dyn Iterator<Item = MaybePersistedNode> + 'a>>,
+    stack: Vec<(MaybePersistedNode, bool)>,
 }
 
 impl<N: NodeReader + RootReader> FusedIterator for UnPersistedNodeIterator<'_, N> {}
 
 impl<'a, N: NodeReader + RootReader> UnPersistedNodeIterator<'a, N> {
-    /// Creates a new iterator over unpersisted nodes in depth-first order.
     fn new(store: &'a N) -> Self {
-        let root = store.root_as_maybe_persisted_node();
-
-        // we must have an unpersisted root node to use this iterator
-        // It's hard to tell at compile time if this is the case, so we assert it here
-        // TODO(rkuris): can we use another trait or generic to enforce this?
-        debug_assert!(root.as_ref().is_none_or(|r| r.unpersisted().is_some()));
-        let (child_iter_stack, stack) = if let Some(root) = root {
-            if let Some(branch) = root
-                .as_shared_node(store)
-                .expect("in memory, so no io")
-                .as_branch()
-            {
-                // Create an iterator over unpersisted children
-                let unpersisted_children: Vec<MaybePersistedNode> = branch
-                    .children
-                    .iter_present()
-                    .filter_map(|(_, child)| child.unpersisted().cloned())
-                    .collect();
-
-                (
-                    vec![Box::new(unpersisted_children.into_iter())
-                        as Box<dyn Iterator<Item = MaybePersistedNode> + 'a>],
-                    vec![root],
-                )
-            } else {
-                // root is a leaf
-                (vec![], vec![root])
-            }
-        } else {
-            (vec![], vec![])
-        };
-
         Self {
             store,
-            stack,
-            child_iter_stack,
+            stack: store
+                .root_as_maybe_persisted_node()
+                .into_iter()
+                .map(|r| (r, false))
+                .collect(),
         }
     }
 }
 
 impl<N: NodeReader + RootReader> Iterator for UnPersistedNodeIterator<'_, N> {
     type Item = MaybePersistedNode;
-
     fn next(&mut self) -> Option<Self::Item> {
-        // Try to get the next child from the current child iterator
-        while let Some(current_iter) = self.child_iter_stack.last_mut() {
-            if let Some(next_child) = current_iter.next() {
-                let shared_node = next_child
-                    .as_shared_node(self.store)
-                    .expect("in memory, so IO is impossible");
-
-                // It's a branch, so we need to get its children
-                if let Some(branch) = shared_node.as_branch() {
-                    // Create an iterator over unpersisted children
-                    let unpersisted_children: Vec<MaybePersistedNode> = branch
-                        .children
-                        .iter_present()
-                        .filter_map(|(_, child)| child.unpersisted().cloned())
-                        .collect();
-
-                    // Push new child iterator to the stack
-                    if !unpersisted_children.is_empty() {
-                        self.child_iter_stack
-                            .push(Box::new(unpersisted_children.into_iter()));
+        while let Some((node, visited)) = self.stack.pop() {
+            if visited {
+                return Some(node);
+            }
+            if node.unpersisted().is_none() {
+                continue;
+            }
+            self.stack.push((node.clone(), true));
+            if let Some(pack) = node.packed() {
+                self.stack.extend(
+                    pack.links
+                        .iter()
+                        .rev()
+                        .filter_map(|(_, c)| c.unpersisted().map(|n| (n.clone(), false))),
+                );
+            } else if let Some(b) = node
+                .as_shared_node(self.store)
+                .expect("unpersisted")
+                .as_branch()
+            {
+                for n in crate::PathComponent::ALL.into_iter().rev() {
+                    if let Some(c) = &b.children[n]
+                        && let Some(n) = c.unpersisted()
+                    {
+                        self.stack.push((n.clone(), false));
                     }
-                    self.stack.push(next_child); // visit this node after the children
-                } else {
-                    // leaf
-                    return Some(next_child);
                 }
-            } else {
-                // Current iterator is exhausted, remove it
-                self.child_iter_stack.pop();
             }
         }
-
-        // No more children to process, pop the next node from the stack
-        self.stack.pop()
+        None
     }
 }
 
@@ -222,11 +184,16 @@ impl<S: WritableStorage, H: HashMode> NodeStore<Committed, S, H> {
 
         // Process each unpersisted node directly from the iterator
         for node in UnPersistedNodeIterator::new(self) {
-            let shared_node = node.as_shared_node(self).expect("in memory, so no IO");
-
-            // Serialize the node into the bump allocator
-            let (slice, persisted_address, idx_size) =
-                serialize_node_to_bump::<H>(bump, &shared_node, node_allocator)?;
+            let (slice, persisted_address, idx_size) = if let Some(pack) = node.packed() {
+                let bytes = pack.serialize(bump).map_err(crate::pack::error)?;
+                let (addr, _) = node_allocator.allocate_node(bytes)?;
+                let index =
+                    crate::AreaIndex::for_pack(bytes.len() as u64).map_err(crate::pack::error)?;
+                (bytes, addr, index.size() as usize)
+            } else {
+                let shared = node.as_shared_node(self)?;
+                serialize_node_to_bump::<H>(bump, &shared, node_allocator)?
+            };
 
             // NOTE(#1488): we need to set the address so that the parent node can
             // reference it when they are serialized within the same batch.
@@ -278,6 +245,12 @@ impl<S: WritableStorage, H: HashMode> NodeStore<Committed, S, H> {
                 .map(|&(data, addr, _)| (addr.get(), data)),
         )?;
 
+        if H::ALGORITHM.is_ethereum() {
+            for (_, addr, node) in allocated_objects {
+                node.persist_at(addr);
+            }
+            return Ok(());
+        }
         self.storage
             .write_cached_nodes(allocated_objects.into_iter().map(|(_, _, node)| node))?;
 

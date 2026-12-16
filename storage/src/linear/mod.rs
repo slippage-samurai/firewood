@@ -155,6 +155,16 @@ impl ReadableNodeMode {
 
 /// Trait for readable storage.
 pub trait ReadableStorage: Debug + Sync + Send {
+    /// Borrow a stable range for one read, falling back to a stream if unmapped.
+    fn with_mapped_bytes<R>(
+        &self,
+        _addr: LinearAddress,
+        _len: usize,
+        _read: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        None
+    }
+
     /// Stream data from the specified address.
     ///
     /// # Arguments

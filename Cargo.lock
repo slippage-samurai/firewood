@@ -1956,6 +1956,7 @@ dependencies = [
  "log",
  "lru",
  "lru-mem",
+ "memmap2",
  "metrics",
  "metrics-util",
  "nonzero_ext",

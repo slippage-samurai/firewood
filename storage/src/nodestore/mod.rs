@@ -421,12 +421,22 @@ impl<K: MutableKind, S: ReadableStorage, H: HashMode> NodeStore<Mutable<K>, S, H
     /// Returns a [`FileIoError`] if the node cannot be read.
     #[inline]
     pub fn read_for_update(&mut self, node: MaybePersistedNode) -> Result<Node, FileIoError> {
-        let arc_wrapped_node = match node.persisted_address() {
-            Some(addr) => match self.storage.take_cached_node(addr) {
-                Some(cached) => cached,
-                None => self.read_node_uncached(addr)?,
-            },
-            None => node.as_shared_node(self)?,
+        let arc_wrapped_node = if H::ALGORITHM.is_ethereum() {
+            if let Some(pack) = node.packed() {
+                SharedNode::new(pack.expand(true).map_err(crate::pack::error)?)
+            } else if let Some(addr) = node.persisted_address() {
+                self.read_area(addr, true)?
+            } else {
+                node.as_shared_node(self)?
+            }
+        } else {
+            match node.persisted_address() {
+                Some(addr) => match self.storage.take_cached_node(addr) {
+                    Some(cached) => cached,
+                    None => self.read_node_uncached(addr)?,
+                },
+                None => node.as_shared_node(self)?,
+            }
         };
         // Skip building the future-delete log when delete tracking is off
         // (it would never be consumed). This branch is on an immutable flag
@@ -614,6 +624,18 @@ impl<S: ReadableStorage, H> ReconstructionSource<S, H> for Reconstructed<S, H> {
 
 /// Reads nodes from a merkle trie.
 pub trait NodeReader {
+    /// Reads one area for a point lookup with the remaining nibble suffix.
+    ///
+    /// # Errors
+    /// Returns a storage error if the area cannot be read.
+    fn read_for_lookup(
+        &self,
+        addr: LinearAddress,
+        _key: &[u8],
+    ) -> Result<crate::Lookup, FileIoError> {
+        self.read_node(addr).map(crate::Lookup::Node)
+    }
+
     /// Returns the node at `addr`.
     ///
     /// # Errors
@@ -645,6 +667,13 @@ where
 {
     fn read_node(&self, addr: LinearAddress) -> Result<SharedNode, FileIoError> {
         self.deref().read_node(addr)
+    }
+    fn read_for_lookup(
+        &self,
+        addr: LinearAddress,
+        key: &[u8],
+    ) -> Result<crate::Lookup, FileIoError> {
+        self.deref().read_for_lookup(addr, key)
     }
 
     fn must_recompute_storage_hash(&self) -> bool {
@@ -1236,6 +1265,18 @@ impl<T, S: ReadableStorage, H: HashMode> NodeReader for NodeStore<Mutable<T>, S,
         self.read_node_from_disk(addr, ReadableNodeMode::Write)
     }
 
+    fn read_for_lookup(
+        &self,
+        addr: LinearAddress,
+        key: &[u8],
+    ) -> Result<crate::Lookup, FileIoError> {
+        if H::ALGORITHM.is_ethereum() {
+            self.lookup_area(addr, key)
+        } else {
+            self.read_node(addr).map(crate::Lookup::Node)
+        }
+    }
+
     fn must_recompute_storage_hash(&self) -> bool {
         self.must_recompute_storage_hash
     }
@@ -1250,6 +1291,18 @@ impl<S: ReadableStorage, H: HashMode> NodeReader for NodeStore<Reconstructed<S, 
         self.read_node_from_disk(addr, ReadableNodeMode::ReconRead)
     }
 
+    fn read_for_lookup(
+        &self,
+        addr: LinearAddress,
+        key: &[u8],
+    ) -> Result<crate::Lookup, FileIoError> {
+        if H::ALGORITHM.is_ethereum() {
+            self.lookup_area(addr, key)
+        } else {
+            self.read_node(addr).map(crate::Lookup::Node)
+        }
+    }
+
     fn must_recompute_storage_hash(&self) -> bool {
         self.must_recompute_storage_hash
     }
@@ -1262,6 +1315,18 @@ impl<S: ReadableStorage, H: HashMode> NodeReader for NodeStore<Reconstructed<S, 
 impl<T: Parentable, S: ReadableStorage, H: HashMode> NodeReader for NodeStore<T, S, H> {
     fn read_node(&self, addr: LinearAddress) -> Result<SharedNode, FileIoError> {
         self.read_node_from_disk(addr, ReadableNodeMode::Read)
+    }
+
+    fn read_for_lookup(
+        &self,
+        addr: LinearAddress,
+        key: &[u8],
+    ) -> Result<crate::Lookup, FileIoError> {
+        if H::ALGORITHM.is_ethereum() {
+            self.lookup_area(addr, key)
+        } else {
+            self.read_node(addr).map(crate::Lookup::Node)
+        }
     }
 
     fn must_recompute_storage_hash(&self) -> bool {
@@ -1434,6 +1499,9 @@ impl<T, S: ReadableStorage, H: HashMode> NodeStore<T, S, H> {
         addr: LinearAddress,
         mode: ReadableNodeMode,
     ) -> Result<SharedNode, FileIoError> {
+        if H::ALGORITHM.is_ethereum() {
+            return self.read_node_uncached(addr);
+        }
         if let Some(node) = self.storage.read_cached_node(addr, mode) {
             return Ok(node);
         }
@@ -1461,9 +1529,62 @@ impl<T, S: ReadableStorage, H: HashMode> NodeStore<T, S, H> {
         addr: LinearAddress,
     ) -> Result<SharedNode, FileIoError> {
         debug_assert!(addr.is_aligned());
+        if H::ALGORITHM.is_ethereum() {
+            return self.read_area(addr, false);
+        }
         // Skip the area size index, which this path doesn't need.
         let mut stream = self.storage.stream_from(addr.get().saturating_add(1))?;
         Ok(self.read_node_from_stream(&mut stream)?.0)
+    }
+
+    fn read_area(&self, addr: LinearAddress, mutable: bool) -> Result<SharedNode, FileIoError> {
+        let mut stream = self.area_stream(addr)?;
+        let index = self.read_area_index(&mut stream)?;
+        if index.is_pack() {
+            return crate::pack::Pack::read(index, &mut stream)
+                .and_then(|p| p.expand(mutable))
+                .map(SharedNode::new)
+                .map_err(crate::pack::error);
+        }
+        Ok(self.read_node_from_stream(&mut stream)?.0)
+    }
+
+    fn lookup_area(&self, addr: LinearAddress, key: &[u8]) -> Result<crate::Lookup, FileIoError> {
+        if let Some(result) = self
+            .storage
+            .with_mapped_bytes(addr, crate::pack::LIMIT, |bytes| {
+                let (&tag, mut rest) = bytes
+                    .split_first()
+                    .ok_or_else(|| Error::other("missing area index"))?;
+                if AreaIndex::try_from(tag)?.is_pack() {
+                    crate::pack::lookup(bytes, key)
+                } else {
+                    Node::from_reader::<H>(&mut rest)
+                        .map(SharedNode::new)
+                        .map(crate::Lookup::Node)
+                }
+            })
+        {
+            match result {
+                Ok(step) => return Ok(step),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                Err(e) => {
+                    return Err(self
+                        .storage
+                        .file_io_error(e, addr.get(), Some("lookup".into())));
+                }
+            }
+        }
+        let mut stream = self.area_stream(addr)?;
+        let index = self.read_area_index(&mut stream)?;
+        if index.is_pack() {
+            return crate::pack::Pack::read(index, &mut stream)
+                .and_then(|p| p.lookup(key))
+                .map_err(crate::pack::error);
+        }
+        Ok(crate::Lookup::Node(
+            self.read_node_from_stream(&mut stream)?.0,
+        ))
     }
 
     /// Opens a stream at the start of the area at `addr`.

@@ -12,6 +12,9 @@ use crate::LinearAddress;
 use crate::Node;
 use crate::NodeReader;
 use crate::SharedNode;
+use crate::pack::Lookup;
+use crate::pack::Pack;
+use crate::pack::{self};
 
 /// A node that is either in memory or on disk.
 ///
@@ -71,6 +74,7 @@ impl From<&MaybePersistedNode> for Option<LinearAddress> {
     fn from(node: &MaybePersistedNode) -> Option<LinearAddress> {
         match &*node.0.lock() {
             MaybePersisted::Unpersisted(_) => None,
+            MaybePersisted::Packed(addr, _) => *addr,
             MaybePersisted::Allocated(address, _) | MaybePersisted::Persisted(address) => {
                 Some(*address)
             }
@@ -79,6 +83,35 @@ impl From<&MaybePersistedNode> for Option<LinearAddress> {
 }
 
 impl MaybePersistedNode {
+    pub(crate) fn from_pack(pack: Pack) -> Self {
+        Self(Arc::new(Mutex::new(MaybePersisted::Packed(
+            None,
+            Arc::new(pack),
+        ))))
+    }
+
+    pub(crate) fn packed(&self) -> Option<Arc<Pack>> {
+        match &*self.0.lock() {
+            MaybePersisted::Packed(_, p) => Some(Arc::clone(p)),
+            _ => None,
+        }
+    }
+
+    /// Looks up a nibble suffix without reconstructing a packed trie.
+    ///
+    /// # Errors
+    /// Returns a storage error on an unreadable or corrupt area.
+    pub fn lookup<S: NodeReader>(&self, storage: &S, key: &[u8]) -> Result<Lookup, FileIoError> {
+        let pack = match &*self.0.lock() {
+            MaybePersisted::Packed(_, p) => Arc::clone(p),
+            MaybePersisted::Persisted(a) => return storage.read_for_lookup(*a, key),
+            MaybePersisted::Unpersisted(n) | MaybePersisted::Allocated(_, n) => {
+                return Ok(Lookup::Node(n.clone()));
+            }
+        };
+        pack.lookup(key).map_err(pack::error)
+    }
+
     /// Converts this `MaybePersistedNode` to a `SharedNode` by reading from the appropriate source.
     ///
     /// If the node is in memory, it returns a clone of the in-memory node.
@@ -99,6 +132,9 @@ impl MaybePersistedNode {
                 Ok(node.clone())
             }
             MaybePersisted::Persisted(address) => storage.read_node(*address),
+            MaybePersisted::Packed(_, p) => {
+                p.expand(false).map(SharedNode::new).map_err(pack::error)
+            }
         }
     }
 
@@ -121,6 +157,7 @@ impl MaybePersistedNode {
                 | MaybePersisted::Allocated(_, shared_node) => {
                     Ok(triomphe::Arc::unwrap_or_clone(shared_node))
                 }
+                MaybePersisted::Packed(_, p) => p.expand(false).map_err(pack::error),
                 MaybePersisted::Persisted(address) => {
                     let shared = storage.read_node(address)?;
                     Ok(shared.deref().clone())
@@ -129,6 +166,7 @@ impl MaybePersistedNode {
             Err(arc) => match &*arc.lock() {
                 MaybePersisted::Unpersisted(shared_node)
                 | MaybePersisted::Allocated(_, shared_node) => Ok(shared_node.deref().clone()),
+                MaybePersisted::Packed(_, p) => p.expand(false).map_err(pack::error),
                 MaybePersisted::Persisted(address) => {
                     let shared = storage.read_node(*address)?;
                     Ok(shared.deref().clone())
@@ -145,6 +183,7 @@ impl MaybePersistedNode {
     pub fn as_linear_address(&self) -> Option<LinearAddress> {
         match &*self.0.lock() {
             MaybePersisted::Unpersisted(_) => None,
+            MaybePersisted::Packed(addr, _) => *addr,
             MaybePersisted::Allocated(address, _) | MaybePersisted::Persisted(address) => {
                 Some(*address)
             }
@@ -159,7 +198,9 @@ impl MaybePersistedNode {
     pub fn persisted_address(&self) -> Option<LinearAddress> {
         match &*self.0.lock() {
             MaybePersisted::Persisted(address) => Some(*address),
-            MaybePersisted::Unpersisted(_) | MaybePersisted::Allocated(_, _) => None,
+            MaybePersisted::Packed(..)
+            | MaybePersisted::Unpersisted(_)
+            | MaybePersisted::Allocated(_, _) => None,
         }
     }
 
@@ -171,7 +212,9 @@ impl MaybePersistedNode {
     #[must_use]
     pub fn unpersisted(&self) -> Option<&Self> {
         match &*self.0.lock() {
-            MaybePersisted::Allocated(_, _) | MaybePersisted::Unpersisted(_) => Some(self),
+            MaybePersisted::Packed(..)
+            | MaybePersisted::Allocated(_, _)
+            | MaybePersisted::Unpersisted(_) => Some(self),
             MaybePersisted::Persisted(_) => None,
         }
     }
@@ -206,6 +249,10 @@ impl MaybePersistedNode {
             match &*guard {
                 MaybePersisted::Unpersisted(node) | MaybePersisted::Allocated(_, node) => {
                     node.clone()
+                }
+                MaybePersisted::Packed(_, p) => {
+                    *guard = MaybePersisted::Packed(Some(addr), Arc::clone(p));
+                    return;
                 }
                 MaybePersisted::Persisted(_) => {
                     unreachable!("Cannot allocate a node that is already persisted on disk");
@@ -248,6 +295,7 @@ impl Display for MaybePersistedNode {
                 write!(f, "A{:p}@{addr}", (*node).as_ptr())
             }
             MaybePersisted::Persisted(addr) => write!(f, "{addr}"),
+            MaybePersisted::Packed(_, p) => write!(f, "P{:p}", Arc::as_ptr(p)),
         }
     }
 }
@@ -260,6 +308,7 @@ impl Display for MaybePersistedNode {
 /// - `Persisted(LinearAddress)`: The node is currently on disk at the specified address
 #[derive(Debug, PartialEq, Eq)]
 enum MaybePersisted {
+    Packed(Option<LinearAddress>, Arc<Pack>),
     Unpersisted(SharedNode),
     Allocated(LinearAddress, SharedNode),
     Persisted(LinearAddress),
