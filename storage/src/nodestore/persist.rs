@@ -245,6 +245,9 @@ impl<S: WritableStorage, H: HashMode> NodeStore<Committed, S, H> {
                 .map(|&(data, addr, _)| (addr.get(), data)),
         )?;
 
+        if self.storage.retain_allocated_nodes() {
+            return Ok(());
+        }
         if H::ALGORITHM.is_ethereum() {
             for (_, addr, node) in allocated_objects {
                 node.persist_at(addr);

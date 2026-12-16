@@ -229,6 +229,12 @@ pub trait ReadableStorage: Debug + Sync + Send {
 
 /// Trait for writable storage.
 pub trait WritableStorage: ReadableStorage {
+    /// Keep the original node handles for stores whose primary representation
+    /// is already in memory. File-backed Ethereum data releases them on flush.
+    fn retain_allocated_nodes(&self) -> bool {
+        false
+    }
+
     /// Writes the given object at the specified offset.
     ///
     /// # Arguments

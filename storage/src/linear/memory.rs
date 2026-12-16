@@ -37,6 +37,12 @@ impl MemStore {
 }
 
 impl WritableStorage for MemStore {
+    // stream_from snapshots the backing buffer, which would copy the entire
+    // store on every lookup if we discarded these handles.
+    fn retain_allocated_nodes(&self) -> bool {
+        true
+    }
+
     fn write(&self, offset: u64, object: &[u8]) -> Result<usize, FileIoError> {
         let offset = offset as usize;
         let mut guard = self.bytes.lock();
