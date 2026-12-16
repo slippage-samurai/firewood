@@ -348,6 +348,65 @@ impl Node {
         Ok(area_index)
     }
 
+    // A point lookup needs just the next address. In particular, don't
+    // allocate a 16-way branch and materialize all sibling hashes per level.
+    pub(crate) fn lookup_ethereum(mut data: &[u8], key: &[u8]) -> std::io::Result<crate::Lookup> {
+        use crate::Lookup;
+        fn short() -> Error {
+            Error::from(std::io::ErrorKind::UnexpectedEof)
+        }
+        let first = data.read_byte()?;
+        if first == 255 {
+            return Err(Error::other("attempt to read freed area"));
+        }
+        let leaf = first & 1 != 0;
+        let branch = BranchFirstByte(first);
+        let (length, overflow) = if leaf {
+            (first >> 1, LEAF_PARTIAL_PATH_LEN_OVERFLOW)
+        } else {
+            (
+                branch.partial_path_length(),
+                BRANCH_PARTIAL_PATH_LEN_OVERFLOW,
+            )
+        };
+        let len = if length < overflow {
+            usize::from(length)
+        } else {
+            data.read_varint()?
+        };
+        let (path, rest) = data.split_at_checked(len).ok_or_else(short)?;
+        let Some(suffix) = key.strip_prefix(path) else {
+            return Ok(Lookup::Value(None));
+        };
+        data = rest;
+        if leaf || branch.has_value() == 1 {
+            let len = data.read_varint()?;
+            let (value, rest) = data.split_at_checked(len).ok_or_else(short)?;
+            if suffix.is_empty() {
+                return Ok(Lookup::Value(Some(value.into())));
+            }
+            data = rest;
+        }
+        let Some(&wanted) = suffix.first() else {
+            return Ok(Lookup::Value(None));
+        };
+        if leaf {
+            return Ok(Lookup::Value(None));
+        }
+        let count = branch.number_children();
+        for slot in 0..if count == 0 { 16 } else { count } {
+            let pos = if count == 0 { slot } else { data.read_byte()? };
+            let (address, rest) = data.split_first_chunk::<8>().ok_or_else(short)?;
+            data = crate::pack::skip_hash(rest)?;
+            if pos == wanted {
+                let addr = LinearAddress::new(u64::from_ne_bytes(*address))
+                    .ok_or_else(|| Error::other("zero address in child"))?;
+                return Ok(Lookup::Address(addr, len.saturating_add(1)));
+            }
+        }
+        Ok(Lookup::Value(None))
+    }
+
     /// Given a reader, return a [Node] from those bytes, deserializing child
     /// hashes under the scheme `H`.
     pub fn from_reader<H: HashMode>(serialized: &mut impl Read) -> Result<Self, Error> {

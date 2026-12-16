@@ -1849,6 +1849,13 @@ impl<T: TrieReader> Merkle<T> {
         loop {
             step = match step {
                 Lookup::Value(value) => return Ok(value),
+                Lookup::Address(addr, skip) => {
+                    let Some(rest) = suffix.get(skip..) else {
+                        return Ok(None);
+                    };
+                    suffix = rest;
+                    self.nodestore.read_for_lookup(addr, suffix)?
+                }
                 Lookup::Next(next, skip) => {
                     let Some(rest) = suffix.get(skip..) else {
                         return Ok(None);

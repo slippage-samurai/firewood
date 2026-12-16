@@ -12,8 +12,8 @@
     reason = "header validation bounds the directory, rows and nibble depths before indexing"
 )]
 
+use std::io;
 use std::io::Read;
-use std::io::{self};
 
 use crate::AreaIndex;
 use crate::BranchNode;
@@ -42,10 +42,22 @@ const STORAGE: u16 = 0x8000;
 pub enum Lookup {
     /// An ordinary trie node.
     Node(SharedNode),
+    /// Continue at an on-disk child after consuming the prefix and edge.
+    Address(LinearAddress, usize),
     /// A packed account points to its storage child. Skip this many nibbles.
     Next(MaybePersistedNode, usize),
     /// A complete hit or miss.
     Value(Option<Box<[u8]>>),
+}
+
+pub(crate) fn skip_hash(data: &[u8]) -> io::Result<&[u8]> {
+    let (&length, rest) = data.split_first().ok_or_else(invalid)?;
+    let len = match length {
+        0 => 32,
+        1..=31 => usize::from(length),
+        _ => return Err(invalid()),
+    };
+    rest.get(len..).ok_or_else(invalid)
 }
 
 fn invalid() -> io::Error {
@@ -343,7 +355,7 @@ impl<'a> View<'a> {
         let p = HEADER + (i + 1) * self.stride;
         u16::from_le_bytes([self.bytes[p - 2], self.bytes[p - 1]])
     }
-    fn row(&self, i: usize) -> io::Result<Row<'a>> {
+    fn payload(&self, i: usize) -> io::Result<(&'a [u8], u16, usize)> {
         let base = HEADER + self.count * self.stride;
         let start = if i == 0 {
             base
@@ -355,18 +367,25 @@ impl<'a> View<'a> {
         if start < base {
             return Err(invalid());
         }
-        let mut data = self.bytes.get(start..end).ok_or_else(invalid)?;
+        let data = self.bytes.get(start..end).ok_or_else(invalid)?;
         if offset & STORAGE == 0 {
-            return Ok((data, None));
+            return Ok((data, 0, end));
         }
         if self.depth > 64 {
             return Err(invalid());
         }
-        let mut mask = [0; 2];
-        data.read_exact(&mut mask)?;
-        let mask = u16::from_le_bytes(mask);
+        let (bits, data) = data.split_first_chunk::<2>().ok_or_else(invalid)?;
+        let mask = u16::from_le_bytes(*bits);
         if mask == 0 {
             return Err(invalid());
+        }
+        Ok((data, mask, end))
+    }
+
+    fn row(&self, i: usize) -> io::Result<Row<'a>> {
+        let (mut data, mask, end) = self.payload(i)?;
+        if mask == 0 {
+            return Ok((data, None));
         }
         let mut children = Children::new();
         for n in PathComponent::ALL {
@@ -407,18 +426,31 @@ impl<'a> View<'a> {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
                 std::cmp::Ordering::Equal => {
-                    let (value, children) = self.row(mid)?;
-                    if tail.is_empty() {
-                        return Ok(Lookup::Value(Some(value.into())));
-                    }
-                    if let Some(children) = children
-                        && let Some(n) = PathComponent::try_new(tail[0])
-                        && let Some(child) = &children[n]
+                    let (mut data, mut mask, end) = self.payload(mid)?;
+                    let wanted = tail.first().copied();
+                    if let Some(n) = wanted
+                        && (n >= 16 || mask & (1 << n) == 0)
                     {
-                        return Ok(Lookup::Next(
-                            child.as_maybe_persisted_node(),
-                            self.suffix + 1,
-                        ));
+                        break;
+                    }
+                    while mask != 0 {
+                        let pos = end - data.len();
+                        let (raw, rest) = data.split_first_chunk::<8>().ok_or_else(invalid)?;
+                        data = skip_hash(rest)?;
+                        if wanted.is_some_and(|n| u32::from(n) == mask.trailing_zeros()) {
+                            if let Some(addr) = LinearAddress::new(u64::from_le_bytes(*raw)) {
+                                return Ok(Lookup::Address(addr, self.suffix + 1));
+                            }
+                            let idx = self
+                                .links
+                                .binary_search_by_key(&pos, |(p, _)| *p)
+                                .map_err(|_| invalid())?;
+                            return Ok(Lookup::Next(self.links[idx].1.clone(), self.suffix + 1));
+                        }
+                        mask &= mask - 1;
+                    }
+                    if wanted.is_none() {
+                        return Ok(Lookup::Value(Some(data.into())));
                     }
                     break;
                 }

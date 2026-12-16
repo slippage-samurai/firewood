@@ -1553,15 +1553,22 @@ impl<T, S: ReadableStorage, H: HashMode> NodeStore<T, S, H> {
         if let Some(result) = self
             .storage
             .with_mapped_bytes(addr, crate::pack::LIMIT, |bytes| {
-                let (&tag, mut rest) = bytes
+                let (&tag, rest) = bytes
                     .split_first()
                     .ok_or_else(|| Error::other("missing area index"))?;
-                if AreaIndex::try_from(tag)?.is_pack() {
+                let idx = AreaIndex::try_from(tag)?;
+                if idx.is_pack() {
                     crate::pack::lookup(bytes, key)
                 } else {
-                    Node::from_reader::<H>(&mut rest)
-                        .map(SharedNode::new)
-                        .map(crate::Lookup::Node)
+                    if idx.size() > crate::pack::LIMIT as u64 {
+                        return Err(Error::from(std::io::ErrorKind::UnexpectedEof));
+                    }
+                    let used = idx.size() as usize;
+                    Node::lookup_ethereum(
+                        rest.get(..used.saturating_sub(1))
+                            .ok_or_else(|| Error::other("invalid area size"))?,
+                        key,
+                    )
                 }
             })
         {
