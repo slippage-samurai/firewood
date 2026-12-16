@@ -34,7 +34,6 @@ use lru_mem::LruCache as MemLruCache;
 use parking_lot::Mutex;
 
 use self::mapped::Mappings;
-
 use super::FileIoError;
 use super::OffsetReader;
 use super::ReadableStorage;
