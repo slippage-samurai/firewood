@@ -431,7 +431,14 @@ impl<H: HashMode> RevisionManager<H> {
                 // revisions write lock. Nested locking order must remain
                 // consistent (always acquire revisions before `by_hash`) to
                 // avoid deadlocks.
-                self.by_hash.write().remove(hash);
+                // A newer commit may already have restored this root.
+                let mut index = self.by_hash.write();
+                if index
+                    .get(hash)
+                    .is_some_and(|live| Arc::ptr_eq(live, &oldest))
+                {
+                    index.remove(hash);
+                }
             }
 
             // The warning in the docs for `Arc::try_unwrap` does not apply here
@@ -1080,6 +1087,36 @@ mod tests {
 
         let _manager = RevisionManager::<MerkleDbHash>::new(config).unwrap();
         assert!(db_dir.path().join("root_store").is_dir());
+    }
+
+    #[test]
+    fn evicting_a_root_keeps_a_newer_occurrence() {
+        use firewood_storage::LeafNode;
+        use firewood_storage::Node;
+        use firewood_storage::Path;
+        let dir = tempfile::tempdir().unwrap();
+        let config = ConfigManager::builder()
+            .root_dir(dir.path().to_path_buf())
+            .manager(RevisionManagerConfig::builder().max_revisions(3).build())
+            .build();
+        let manager = RevisionManager::<EthHash>::new(config).unwrap();
+        let mut retained = None;
+        for value in [1, 2, 1, 3] {
+            let base = manager.current_revision();
+            let mut proposal = NodeStore::new(&base).unwrap();
+            *proposal.root_mut() = Some(Node::Leaf(LeafNode {
+                partial_path: Path::from([0; 64]),
+                value: Box::new([value]),
+            }));
+            let proposal: Arc<ImmutableProposalNodeStore<_, EthHash>> =
+                Arc::new(proposal.try_into().unwrap());
+            manager.add_proposal(proposal.clone());
+            manager.commit(proposal).unwrap();
+            if value == 1 {
+                retained = manager.root_hash();
+            }
+        }
+        assert!(manager.revision(retained.unwrap()).is_ok());
     }
 
     #[hash_mode]
