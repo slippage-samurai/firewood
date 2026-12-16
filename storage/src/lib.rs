@@ -353,6 +353,17 @@ pub enum CheckerError {
         description: String,
     },
 
+    /// The stored account bytes disagree with the storage trie.
+    #[error("Inconsistent account storage root at {path:?} in area {address}")]
+    StorageRootMismatch {
+        /// Full account path
+        path: Path,
+        /// Area containing the account
+        address: LinearAddress,
+        /// Parent of the account node
+        parent: TrieNodeParent,
+    },
+
     /// Hash mismatch for a node
     #[error(
         "Hash mismatch for node {path:?} at address {address}: parent stored {parent_stored_hash}, computed {computed_hash}"
@@ -489,7 +500,8 @@ impl CheckerError {
             | CheckerError::AreaIntersects { parent, .. }
             | CheckerError::AreaMisaligned { parent, .. }
             | CheckerError::IO { parent, .. } => Some(*parent),
-            CheckerError::HashMismatch { parent, .. }
+            CheckerError::StorageRootMismatch { parent, .. }
+            | CheckerError::HashMismatch { parent, .. }
             | CheckerError::NodeLargerThanArea { parent, .. }
             | CheckerError::InvalidKey { parent, .. } => Some(StoredAreaParent::TrieNode(*parent)),
             CheckerError::FreelistAreaSizeMismatch { parent, .. } => {

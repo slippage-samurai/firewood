@@ -437,7 +437,28 @@ where
             }]);
         }
 
-        // compute the hash of the node and check it against the stored hash
+        // Ethereum hashing overwrites the storage root in the preimage. It
+        // cannot detect corruption of that field as returned by point reads.
+        if hash_check
+            && H::ALGORITHM.is_ethereum()
+            && current_path_prefix.0.len() == 64
+            && let Some(value) = node.value()
+        {
+            let hashes = match node.as_ref() {
+                Node::Branch(branch) => branch.children_hashes(),
+                Node::Leaf(_) => crate::Children::new(),
+            };
+            if crate::fix_account_storage_root_value(value, &hashes)
+                .is_some_and(|canonical| canonical.as_ref() != value)
+            {
+                return Err(vec![CheckerError::StorageRootMismatch {
+                    path: current_path_prefix,
+                    address: subtrie_root_address,
+                    parent,
+                }]);
+            }
+        }
+
         if hash_check {
             let hash = Self::compute_node_ethhash(&node, &path_prefix, has_peers);
             if hash != subtrie_root_hash {
@@ -1078,14 +1099,16 @@ mod test {
         let mut storage = Children::new();
         storage[PathComponent::ALL[0]] = Some(Child::AddressWithHash(slot_addr, slot_hash));
         let value: Box<[u8]> = Box::new([0xc4, 0x80, 0x80, 0x80, 0x80]);
-        let contract = Node::Branch(Box::new(BranchNode {
+        let mut contract = BranchNode {
             partial_path: Path::new(),
-            value: Some(value.clone()),
+            value: None,
             children: storage,
-        }));
+        };
+        contract.value = crate::fix_account_storage_root_value(&value, &contract.children_hashes());
+        let contract = Node::Branch(Box::new(contract));
         let account = Node::Leaf(LeafNode {
             partial_path: Path::new(),
-            value,
+            value: crate::fix_account_storage_root_value(&value, &Children::new()).unwrap(),
         });
         let mut children = Children::new();
         children[PathComponent::ALL[0]] = Some(Child::Node(contract.clone()));
@@ -1107,20 +1130,20 @@ mod test {
 
         let path_prefix = Path::from([0; 63]);
         let root_hash = hash_node::<EthHash>(&pack.expand(false).unwrap(), &path_prefix);
-        let subtree = SubTrieMetadata {
+        let subtree = || SubTrieMetadata {
             virtual_node: None,
             root_address: pack_addr,
-            root_hash,
+            root_hash: root_hash.clone(),
             parent: TrieNodeParent::Root,
             depth: 0,
-            path_prefix,
+            path_prefix: path_prefix.clone(),
             has_peers: false,
             skip_visited: true,
         };
         let mut visited = LinearAddressRangeSet::new(high_watermark).unwrap();
         let mut stats = TrieStats::default();
         store
-            .visit_trie_helper(subtree, &mut visited, &mut stats, None, true)
+            .visit_trie_helper(subtree(), &mut visited, &mut stats, None, true)
             .unwrap();
         assert!(visited.complement().into_iter().next().is_none());
         assert_eq!(stats.kv_count, 3);
@@ -1130,6 +1153,21 @@ mod test {
         assert_eq!(stats.leaf_area_counts.get(&slot_size), Some(&1));
         assert_eq!(stats.low_occupancy_branch_area_count, 0);
         assert_eq!(stats.depths, BTreeMap::from([(1, 1), (2, 1)]));
+
+        // Last row ends with its storage root and a one-byte empty code hash.
+        let mut corrupt = pack;
+        *corrupt.bytes.iter_mut().rev().nth(1).unwrap() ^= 1;
+        store
+            .storage()
+            .write(pack_addr.get(), &corrupt.bytes)
+            .unwrap();
+        let mut visited = LinearAddressRangeSet::new(high_watermark).unwrap();
+        let errors = store
+            .visit_trie_helper(subtree(), &mut visited, &mut stats, None, true)
+            .unwrap_err();
+        assert!(
+            matches!(errors.as_slice(), [CheckerError::StorageRootMismatch { address, .. }] if *address == pack_addr)
+        );
     }
 
     #[hash_mode]
