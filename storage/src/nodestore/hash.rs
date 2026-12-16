@@ -135,13 +135,64 @@ where
         mut root_path: Path,
     ) -> Result<(MaybePersistedNode, HashType), FileIoError> {
         let depth = root_path.len();
-        self.hash_helper_inner(
-            node,
-            PathGuard::from_path(&mut root_path),
-            None,
-            depth,
-            None,
-        )
+        self.hash_helper_inner(node, PathGuard::from_path(&mut root_path), None, depth)
+    }
+
+    // Hash internal branches directly. The pack owns these rows, so only
+    // edges leaving it need independently allocated shared nodes.
+    fn hash_pack(
+        &self,
+        node: Node,
+        mut prefix: PathGuard<'_>,
+        folded: Option<PathComponent>,
+        depth: usize,
+        builder: &mut crate::pack::Builder,
+    ) -> Result<HashType, FileIoError> {
+        let here = depth.saturating_add(node.partial_path().len());
+        if here == builder.end {
+            if node.is_leaf() {
+                builder.push(&node, &prefix).map_err(crate::pack::error)?;
+                return Ok(builder.leaf_hash());
+            }
+            // An account with storage needs the stock storage-root fold.
+            let (account, hash) =
+                self.hash_helper_inner(node, PathGuard::new(&mut prefix), None, depth)?;
+            let shared = account.as_shared_node(self)?;
+            builder.push(&shared, &prefix).map_err(crate::pack::error)?;
+            return Ok(hash);
+        }
+        let Node::Branch(mut branch) = node else {
+            unreachable!("validated pack")
+        };
+        let mut hashes = Children::new();
+        for (n, edge) in &mut branch.children {
+            let Some(Child::Node(child)) = edge.take() else {
+                continue;
+            };
+            let mut path = PathGuard::new(&mut prefix);
+            path.0.extend_from_slice(&branch.partial_path);
+            path.0.push(n.as_u8());
+            hashes[n] = Some(crate::ensure_stack(|| {
+                self.hash_pack(child, path, None, here.saturating_add(1), builder)
+            })?);
+        }
+        let path = branch.partial_path.as_components();
+        Ok(if let Some(n) = folded {
+            hash_node_as_storage_trie_root_parts::<H, _, _>(
+                prefix.as_components(),
+                n,
+                path,
+                None,
+                hashes,
+            )
+        } else {
+            H::to_hash(&HashableShunt::new(
+                prefix.as_components(),
+                path,
+                None,
+                hashes,
+            ))
+        })
     }
 
     /// Recursive helper that hashes the given `node` and the subtree rooted at it.
@@ -156,25 +207,22 @@ where
         mut path_prefix: PathGuard<'_>,
         fake_root_extra_nibble: Option<PathComponent>,
         depth: usize,
-        mut pack: Option<&mut crate::pack::Builder>,
     ) -> Result<(MaybePersistedNode, HashType), FileIoError> {
         if H::ALGORITHM.is_ethereum()
-            && pack.is_none()
-            && let Some(mut builder) = crate::pack::Builder::plan(&node, depth)
+            && let Some(mut builder) = crate::pack::Builder::plan(&mut node, depth)
         {
-            let (_, hash) = self.hash_helper_inner(
+            let hash = self.hash_pack(
                 node,
                 path_prefix,
                 fake_root_extra_nibble,
                 depth,
-                Some(&mut builder),
+                &mut builder,
             )?;
             let packed = builder.finish().map_err(crate::pack::error)?;
             return Ok((MaybePersistedNode::from_pack(packed), hash));
         }
         // Physical depth includes the folded storage-root nibble.
         let here = depth.saturating_add(node.partial_path().len());
-        let terminal = pack.as_ref().is_some_and(|builder| builder.end == here);
         // If this is a branch, find all unhashed children and recursively hash them.
         trace!("hashing {node:?} at {path_prefix:?}");
         if let Node::Branch(ref mut b) = node {
@@ -257,7 +305,6 @@ where
                             child_path_prefix,
                             make_fake_root,
                             here.saturating_add(1),
-                            if terminal { None } else { pack.as_deref_mut() },
                         )
                     })?
                 };
@@ -275,15 +322,7 @@ where
 
         // At this point, we either have a leaf or a branch with all children hashed.
         // if the encoded child hash <32 bytes then we use that RLP
-        if terminal && let Some(builder) = pack.as_mut() {
-            builder
-                .push(&node, &path_prefix)
-                .map_err(crate::pack::error)?;
-        }
         let hash = match fake_root_extra_nibble {
-            _ if terminal && matches!(node, Node::Leaf(_)) => {
-                pack.expect("terminal row").leaf_hash()
-            }
             Some(nibble) if H::ALGORITHM.is_ethereum() => {
                 hash_node_as_storage_trie_root_for_node::<H>(
                     path_prefix.as_components(),

@@ -1090,12 +1090,12 @@ mod test {
         let mut children = Children::new();
         children[PathComponent::ALL[0]] = Some(Child::Node(contract.clone()));
         children[PathComponent::ALL[1]] = Some(Child::Node(account.clone()));
-        let branch = Node::Branch(Box::new(BranchNode {
+        let mut branch = Node::Branch(Box::new(BranchNode {
             partial_path: Path::new(),
             value: None,
             children,
         }));
-        let mut builder = crate::pack::Builder::plan(&branch, 63).unwrap();
+        let mut builder = crate::pack::Builder::plan(&mut branch, 63).unwrap();
         builder.push(&contract, &Path::from([0; 64])).unwrap();
         builder.push(&account, &Path::from([1; 64])).unwrap();
         let pack = builder.finish().unwrap();

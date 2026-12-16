@@ -30,8 +30,13 @@ use crate::Node;
 use crate::Path;
 use crate::PathComponent;
 use crate::SharedNode;
+use crate::eth_encoding::nibbles_to_eth_compact;
 use crate::hash_node;
-use crate::hash_preimage;
+use crate::rlp::EMPTY_TRIE_ROOT;
+use crate::rlp::RlpItem;
+use crate::rlp::RlpList;
+use crate::rlp::encode_list;
+use crate::rlp::replace_list_field;
 
 pub(crate) const LIMIT: usize = 16 * 1024;
 const HEADER: usize = 6;
@@ -80,30 +85,42 @@ struct Plan<'a> {
     stride: usize,
     size: usize,
     rows: usize,
-    leaves: Vec<(&'a Node, usize)>,
+    leaves: Vec<&'a LeafNode>,
 }
 
 impl<'a> Plan<'a> {
-    fn visit(&mut self, node: &'a Node, depth: usize) -> Option<()> {
+    fn visit(&mut self, node: &'a mut Node, depth: usize) -> Option<()> {
         let here = depth + node.partial_path().len();
         if here == self.end {
             let value = node.value()?;
             self.size += self.stride + value.len();
-            if let Node::Branch(b) = node {
-                if here != 64 || b.children.count() == 0 {
-                    return None;
-                }
-                self.size += 2 + 41 * b.children.count();
-            } else {
-                self.leaves.push((node, depth));
-            }
-            // Short storageRoot fields in an incoming account may grow
-            // when the canonical root is installed.
-            if here == 64
-                && let Ok(updated) =
-                    crate::rlp::replace_list_field(value, 2, &crate::rlp::EMPTY_TRIE_ROOT)
+            // Most storage roots are already canonical. Normalize a changed
+            // leaf once for both serialization and its Ethereum preimage.
+            let update = if here == 64
+                && !RlpList::parse(value)
+                    .and_then(|r| r.nth_bytes(2))
+                    .is_ok_and(|field| field == EMPTY_TRIE_ROOT)
             {
-                self.size += updated.len().saturating_sub(value.len());
+                replace_list_field(value, 2, &EMPTY_TRIE_ROOT).ok()
+            } else {
+                None
+            };
+            if let Some(new_value) = &update {
+                self.size += new_value.len().saturating_sub(value.len());
+            }
+            match node {
+                Node::Branch(b) => {
+                    if here != 64 || b.children.count() == 0 {
+                        return None;
+                    }
+                    self.size += 2 + 41 * b.children.count();
+                }
+                Node::Leaf(leaf) => {
+                    if let Some(new_value) = update {
+                        leaf.value = new_value;
+                    }
+                    self.leaves.push(leaf);
+                }
             }
             self.rows += 1;
             return (self.size <= LIMIT).then_some(());
@@ -112,7 +129,8 @@ impl<'a> Plan<'a> {
         if here > self.end || b.value.is_some() || b.children.count() < 2 {
             return None;
         }
-        for (_, child) in b.children.iter_present() {
+        for (_, edge) in &mut b.children {
+            let Some(child) = edge else { continue };
             // A clean reference belongs to another area. Never absorb it
             // without retiring that area in the revision's deleted list.
             let Child::Node(n) = child else { return None };
@@ -122,11 +140,13 @@ impl<'a> Plan<'a> {
     }
 
     fn hashes(&self) -> std::vec::IntoIter<HashType> {
-        let zero = [0; 128];
         let preimages: Vec<_> = self
             .leaves
             .iter()
-            .map(|&(n, d)| hash_preimage::<EthHash>(n, &Path::from(&zero[..d])))
+            .map(|n| {
+                let compact = nibbles_to_eth_compact(n.partial_path.as_components(), true);
+                encode_list(&[RlpItem::Bytes(&compact), RlpItem::Bytes(&n.value)])
+            })
             .collect();
         let long: Vec<_> = preimages
             .iter()
@@ -160,11 +180,14 @@ pub(crate) struct Builder {
 }
 
 impl Builder {
-    pub(crate) fn plan(node: &Node, depth: usize) -> Option<Self> {
+    pub(crate) fn plan(node: &mut Node, depth: usize) -> Option<Self> {
         if depth == 0 || depth >= 128 || depth == 64 || !matches!(node, Node::Branch(_)) {
             return None;
         }
         let end = if depth < 64 { 64 } else { 128 };
+        if depth + node.partial_path().len() >= end {
+            return None;
+        }
         let suffix = end - depth;
         let stride = suffix.div_ceil(2) + 2;
         let mut plan = Plan {
@@ -528,7 +551,7 @@ mod tests {
     }
 
     fn encode(node: &Node) -> Pack {
-        let mut builder = Builder::plan(node, 127).unwrap();
+        let mut builder = Builder::plan(&mut node.clone(), 127).unwrap();
         for (n, child) in node.as_branch().unwrap().children.iter_present() {
             let Child::Node(leaf) = child else {
                 unreachable!()
@@ -548,7 +571,7 @@ mod tests {
         let large = encode(&root);
         assert_eq!(large.bytes.len(), LIMIT);
         assert_eq!(large.expand(true).unwrap(), root);
-        assert!(Builder::plan(&pair(max + 1), 127).is_none());
+        assert!(Builder::plan(&mut pair(max + 1), 127).is_none());
         let small = encode(&pair(2));
         assert!(small.bytes[0] < large.bytes[0]);
         for pack in [small, large] {
