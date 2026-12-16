@@ -91,11 +91,16 @@ where
     }
 
     fn val<K: api::KeyType>(&self, key: K) -> Result<Option<Value>, api::Error> {
+        // A slot update changes the storage root embedded in the account RLP.
+        if H::ALGORITHM.is_ethereum() && key.as_ref().len() == ACCOUNT_KEY_BYTES {
+            self.ensure_hashed()?;
+        }
         let merkle = Merkle::from(self);
         Ok(merkle.get_value(key.as_ref())?)
     }
 
     fn single_key_proof<K: api::KeyType>(&self, key: K) -> Result<FrozenProof, api::Error> {
+        self.ensure_hashed()?;
         let merkle = Merkle::from(self);
         merkle.prove(key.as_ref()).map_err(api::Error::from)
     }
@@ -106,6 +111,7 @@ where
         last_key: Option<K>,
         limit: Option<NonZeroUsize>,
     ) -> Result<FrozenRangeProof, api::Error> {
+        self.ensure_hashed()?;
         Merkle::from(self).range_proof(
             first_key.as_ref().map(AsRef::as_ref),
             last_key.as_ref().map(AsRef::as_ref),
@@ -114,6 +120,9 @@ where
     }
 
     fn iter_option<K: KeyType>(&self, first_key: Option<K>) -> Result<Self::Iter<'_>, api::Error> {
+        if H::ALGORITHM.is_ethereum() {
+            self.ensure_hashed()?;
+        }
         match first_key {
             Some(key) => Ok(MerkleKeyValueIter::from_key(self, key)),
             None => Ok(MerkleKeyValueIter::from(self)),
@@ -1374,6 +1383,57 @@ mod test {
         let committed = db.root_hash().unwrap();
         let historical = db.revision(committed).unwrap();
         assert_eq!(&*historical.val(b"k").unwrap().unwrap(), b"v");
+    }
+
+    #[test]
+    fn reconstructed_account_and_proofs_are_correct_before_root_hash() {
+        let db = TestDb::<EthHash>::new();
+        let account = [0x11; 32];
+        let slots = [[0x31; 32], [0x32; 32]];
+        let key = |slot: &[u8; 32]| [account.as_slice(), slot.as_slice()].concat();
+        let mut rlp = rlp::RlpStream::new_list(4);
+        rlp.append(&1u64)
+            .append(&2u64)
+            .append(&[0u8; 32].as_slice())
+            .append(&[3u8; 32].as_slice());
+        let value = rlp.out().to_vec();
+        db.propose([
+            (account.to_vec(), value.clone()),
+            (vec![0x12; 32], value.clone()),
+            (vec![0x22; 32], value),
+            (key(&slots[0]), vec![1]),
+            (key(&slots[1]), vec![2]),
+        ])
+        .unwrap()
+        .commit()
+        .unwrap();
+        let db = db.reopen();
+        let parent = db.committed_view(db.root_hash().unwrap()).unwrap();
+        let update = [(key(&slots[0]), vec![3])];
+        let expected = db.propose(update.clone()).unwrap();
+        // Each assertion must be the first read of a fresh lazy reconstruction.
+        let view = || db.reconstruct_from_view(&parent, update.clone()).unwrap();
+        assert_eq!(
+            crate::eth_get_proof(&view(), &account, &slots).unwrap(),
+            crate::eth_get_proof(&expected, &account, &slots).unwrap()
+        );
+        assert_eq!(view().val(account).unwrap(), expected.val(account).unwrap());
+        assert_eq!(
+            view().range_proof(Some(account), None, None).unwrap(),
+            expected.range_proof(Some(account), None, None).unwrap()
+        );
+        assert_eq!(
+            view()
+                .iter()
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            expected
+                .iter()
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        );
     }
 
     #[hash_mode]

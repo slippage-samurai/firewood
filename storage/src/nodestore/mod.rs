@@ -585,6 +585,16 @@ pub trait HashedNodeReader: TrieReader {
 
     /// Gets the hash of the root node of an immutable merkle trie.
     fn root_hash(&self) -> Option<TrieHash>;
+
+    /// Materialize child hashes and account storage roots for a lazy reconstruction.
+    /// Committed revisions and proposals already have both.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying error if hashing needs an unreadable storage child.
+    fn ensure_hashed(&self) -> Result<(), FileIoError> {
+        Ok(())
+    }
 }
 
 /// Reads nodes and the root address from a merkle trie.
@@ -949,15 +959,13 @@ impl DeletedNodeTracking {
 /// These are unparented, and only contain an in-memory root.
 ///
 /// The root node is held in an [`arc_swap::ArcSwapAny`] so that
-/// [`HashedNodeReader::root_hash`] can replace it atomically with the
-/// fully-hashed version produced by hashing (children rewritten from
-/// `Child::Node` to `Child::MaybePersisted`). Reconstruction chains that
-/// never request the hash never pay for the swap.
+/// [`HashedNodeReader::ensure_hashed`] can publish hashes and account storage
+/// roots on demand. Reconstructing a chain and reading individual storage slots
+/// can still avoid hashing the overlay.
 #[derive(Debug)]
 pub struct Reconstructed<S, H> {
     /// The current root node. `None` for an empty trie; otherwise an
-    /// atomically-swappable `SharedNode`. After the first `root_hash` call
-    /// the swapped-in value's children are all `Child::MaybePersisted`.
+    /// atomically-swappable `SharedNode`. Once hashed, it has no dirty children.
     root: Option<arc_swap::ArcSwapAny<TriompheArc<Node>>>,
     /// Lazily computed root hash (write-once, then lock-free reads).
     hash: OnceLock<TrieHash>,
@@ -971,11 +979,13 @@ pub struct Reconstructed<S, H> {
 impl<S, H> Clone for Reconstructed<S, H> {
     fn clone(&self) -> Self {
         Self {
+            // A concurrent hash may finish mid-clone. Never pair its completion
+            // marker with a root read before the hashed children were published.
+            hash: self.hash.clone(),
             root: self
                 .root
                 .as_ref()
                 .map(|swap| arc_swap::ArcSwapAny::new(swap.load_full())),
-            hash: self.hash.clone(),
             parent_anchor: Arc::clone(&self.parent_anchor),
         }
     }
@@ -1418,31 +1428,37 @@ where
         None
     }
 
+    fn root_hash(&self) -> Option<TrieHash> {
+        self.ensure_hashed().ok()?;
+        self.kind.hash.get().cloned()
+    }
+
     // Lazily compute and cache the hash. The hashed root (with children rewritten
     // to `Child::MaybePersisted`) is swapped back into `self.kind.root` so any
     // subsequent fork-then-reconstruct walks Arc-shared children instead of
     // deep-cloning every `Child::Node` subtree. We don't parallelise the hash
     // because reconstructed views don't benefit much from multiple threads.
-    fn root_hash(&self) -> Option<TrieHash> {
-        if let Some(hash) = self.kind.hash.get() {
-            return Some(hash.clone());
+    fn ensure_hashed(&self) -> Result<(), FileIoError> {
+        let Some(swap) = self.kind.root.as_ref() else {
+            return Ok(());
+        };
+        if self.kind.hash.get().is_some() {
+            return Ok(());
         }
-        let swap = self.kind.root.as_ref()?;
         let current = swap.load_full();
         let node_val: Node = Node::clone(&current);
-        let (hashed_mp, hash) = self.hash_helper(node_val, Path::new()).ok()?;
+        let (hashed_mp, hash) = self.hash_helper(node_val, Path::new())?;
         // Extract the in-memory SharedNode from the freshly-built MaybePersistedNode
         // (always the `Unpersisted` variant here, so this is a Mutex lock + Arc clone,
         // no I/O). Replace the unhashed root with the fully-hashed one. If another
         // thread raced us, the loser's swap overwrites with an equivalent tree; both
         // contain the same trie content, only the children's form differs
         // (`Child::Node` vs `Child::MaybePersisted`) and both are valid reads.
-        let hashed_shared = hashed_mp.as_shared_node(self).ok()?;
+        let hashed_shared = hashed_mp.as_shared_node(self)?;
         swap.store(TriompheArc::new(hashed_shared));
-        let hash = hash.into_triehash();
-        // If another thread raced us on the hash too, discard ours — same value.
-        let _ = self.kind.hash.set(hash.clone());
-        Some(hash)
+        // Publish the hash only after readers can see all the materialized children.
+        let _ = self.kind.hash.set(hash.into_triehash());
+        Ok(())
     }
 }
 
@@ -1453,6 +1469,10 @@ impl<T: HashedNodeReader> HashedNodeReader for &T {
 
     fn root_hash(&self) -> Option<TrieHash> {
         (**self).root_hash()
+    }
+
+    fn ensure_hashed(&self) -> Result<(), FileIoError> {
+        (**self).ensure_hashed()
     }
 }
 
@@ -1651,6 +1671,10 @@ where
 
     fn root_hash(&self) -> Option<TrieHash> {
         self.as_ref().root_hash()
+    }
+
+    fn ensure_hashed(&self) -> Result<(), FileIoError> {
+        self.as_ref().ensure_hashed()
     }
 }
 
