@@ -1,11 +1,6 @@
 // Copyright (C) 2023, Ava Labs, Inc. All rights reserved.
 // See the file LICENSE.md for licensing terms.
 
-// This synchronous file layer is a simple implementation of what we
-// want to do for I/O. This uses a [Mutex] lock around a simple `File`
-// object. Instead, we probably should use an IO system that can perform multiple
-// read/write operations at once
-
 #![expect(
     clippy::arithmetic_side_effects,
     reason = "Found 5 occurrences after enabling the lint."
@@ -19,6 +14,8 @@
     reason = "Found 1 occurrences after enabling the lint."
 )]
 
+mod mapped;
+
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -26,6 +23,7 @@ use std::mem::DropGuard;
 use std::num::NonZero;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use firewood_metrics::GaugeExt;
 use firewood_metrics::firewood_counter;
@@ -34,6 +32,8 @@ use firewood_metrics::firewood_histogram;
 use lru::LruCache as EntryLruCache;
 use lru_mem::LruCache as MemLruCache;
 use parking_lot::Mutex;
+
+use self::mapped::Mappings;
 
 use super::FileIoError;
 use super::OffsetReader;
@@ -53,11 +53,9 @@ use crate::linear::ReadableNodeMode;
 /// process from opening the same database — along with two in-memory LRU caches
 /// that sit in front of it: one for trie nodes and one for free-list links.
 ///
-/// Reads and writes go through positioned (`pread`/`pwrite`) syscalls, so they
-/// share no file cursor and take no per-handle lock; the caches absorb most
-/// reads so that the hot path rarely touches disk. The only serialization
-/// points are the two cache mutexes and, on the io-uring path, the ring's
-/// internal lock.
+/// Locking enables scoped reads of mapped node ranges. Header reads, tails
+/// beyond the mapped range, and unlocked inspection tools use positioned I/O.
+/// Other processes must respect the advisory lock, including on truncation.
 #[derive(Debug)]
 pub struct FileBacked {
     /// Path of the on-disk database file.
@@ -98,6 +96,9 @@ pub struct FileBacked {
     /// dropped in declaration order).
     #[cfg(io_uring)]
     ring: super::io_uring::IoUringProxy,
+    /// Mappings must drop before the file lock. Unlocked handles never map.
+    mappings: OnceLock<Mappings>,
+    lock_init: Mutex<()>,
     /// The open file handle backing this storage, wrapped so that the advisory
     /// lock taken by [`Self::lock`] is released when the handle is dropped.
     fd: UnlockOnDrop,
@@ -122,6 +123,17 @@ impl FileBacked {
     /// Acquire an advisory lock on the underlying file to prevent multiple processes
     /// from accessing it simultaneously
     pub fn lock(&self) -> Result<(), FileIoError> {
+        self.locked_mappings().map(|_| ())
+    }
+
+    fn locked_mappings(&self) -> Result<&Mappings, FileIoError> {
+        if let Some(maps) = self.mappings.get() {
+            return Ok(maps);
+        }
+        let _init = self.lock_init.lock();
+        if let Some(maps) = self.mappings.get() {
+            return Ok(maps);
+        }
         self.fd.try_lock().map_err(|e| {
             let context =
                 "unable to obtain advisory lock: database may be opened by another instance"
@@ -129,7 +141,9 @@ impl FileBacked {
             // Convert TryLockError to a generic IO error for our FileIoError
             let io_error = std::io::Error::new(std::io::ErrorKind::WouldBlock, e);
             self.file_io_error(io_error, 0, Some(context))
-        })
+        })?;
+        let len = self.size()?;
+        Ok(self.mappings.get_or_init(|| Mappings::new(len)))
     }
 
     /// Create or open a file at a given path
@@ -144,7 +158,6 @@ impl FileBacked {
         let fd = OpenOptions::new()
             .read(true)
             .write(true)
-            .truncate(truncate)
             .create(create)
             .open(&path)
             .map_err(|e| FileIoError {
@@ -162,7 +175,7 @@ impl FileBacked {
             context: Some("io_uring setup".to_owned()),
         })?;
 
-        Ok(Self {
+        let storage = Self {
             cache: Mutex::new(MemLruCache::new(node_cache_memory_limit.get())),
             free_list_cache: Mutex::new(EntryLruCache::new(freelist_entries_for_kb(
                 freelist_memory_limit_kb,
@@ -171,19 +184,38 @@ impl FileBacked {
             filename: path,
             #[cfg(io_uring)]
             ring,
+            mappings: OnceLock::new(),
+            lock_init: Mutex::new(()),
             fd: DropGuard::new(fd, unlock),
-        })
+        };
+        // O_TRUNC would destroy a different handle's live mappings before
+        // we even get a chance to acquire its advisory lock.
+        if truncate {
+            storage.set_len(0)?;
+        }
+        Ok(storage)
     }
 
     /// Set the length of this file.
     pub fn set_len(&self, size: u64) -> Result<(), FileIoError> {
-        self.fd
-            .set_len(size)
+        self.locked_mappings()?
+            .set_len(&self.fd, size)
             .map_err(|e| self.file_io_error(e, 0, Some("set_len".to_owned())))
     }
 }
 
 impl ReadableStorage for FileBacked {
+    /// Keep the callback read-only. Writing or resizing this file while the
+    /// same thread holds a mapped borrow could wait on its own range guard.
+    fn with_mapped_bytes<R>(
+        &self,
+        addr: LinearAddress,
+        len: usize,
+        read: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        self.mappings.get()?.read(&self.fd, addr.get(), len, read)
+    }
+
     fn stream_from(&self, addr: u64) -> Result<impl OffsetReader, FileIoError> {
         firewood_counter!(READ_NODE, "from" => "file").increment(1);
         firewood_counter!(IO_READ_COUNT).increment(1);
@@ -258,8 +290,10 @@ impl WritableStorage for FileBacked {
         // BLOCKING: `write_all_at` is a blocking pwrite(2) syscall. Duration depends on I/O
         // scheduler, storage device latency, and page-cache pressure. On a cold page cache or
         // slow device this can be tens of milliseconds. Called per-node on the non-io-uring path.
-        self.fd
-            .write_all_at(object, offset)
+        self.locked_mappings()?
+            .write(&self.fd, offset, object.len(), || {
+                self.fd.write_all_at(object, offset)
+            })
             .map(|()| {
                 firewood_counter!(IO_WRITE_COUNT).increment(1);
                 firewood_counter!(IO_BYTES_WRITTEN).increment(object.len() as u64);
@@ -277,8 +311,10 @@ impl WritableStorage for FileBacked {
         writes: I,
     ) -> Result<usize, FileIoError> {
         use std::os::fd::AsRawFd;
-        self.ring
-            .write_batch(self.fd.as_raw_fd(), writes)
+        self.locked_mappings()?
+            .write_batch(&self.fd, || {
+                self.ring.write_batch(self.fd.as_raw_fd(), writes)
+            })
             .map_err(|err| err.into_file_io_error(Some(self.filename.clone())))
     }
 
@@ -327,7 +363,7 @@ const PREDICTIVE_READ_BUFFER_SIZE: usize = 1024;
 
 /// A reader that can predictively read from a file, avoiding reading past boundaries, but reading in 1k chunks
 struct PredictiveReader<'a> {
-    fd: &'a File,
+    storage: &'a FileBacked,
     buffer: [u8; PREDICTIVE_READ_BUFFER_SIZE],
     offset: u64,
     len: usize,
@@ -338,10 +374,8 @@ struct PredictiveReader<'a> {
 
 impl<'a> PredictiveReader<'a> {
     fn new(fb: &'a FileBacked, start: u64) -> Self {
-        let fd = &fb.fd;
-
         Self {
-            fd,
+            storage: fb,
             buffer: [0u8; PREDICTIVE_READ_BUFFER_SIZE],
             offset: start,
             len: 0,
@@ -363,11 +397,20 @@ impl Drop for PredictiveReader<'_> {
 impl Read for PredictiveReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, std::io::Error> {
         if self.len == self.pos {
-            // BLOCKING: `read_at` is a blocking pread(2) syscall. Every cache miss on the read
-            // path goes through here. On warm page cache this is sub-microsecond; on cold cache
-            // or slow storage this can be many milliseconds. Called on any trie traversal that
-            // encounters a node not in the in-memory cache.
-            let read = self.fd.read_at(&mut self.buffer, self.offset)?;
+            let mapped = self.storage.mappings.get().and_then(|maps| {
+                maps.read(&self.storage.fd, self.offset, self.buffer.len(), |bytes| {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the mapping supplies exactly the requested buffer length"
+                    )]
+                    self.buffer.copy_from_slice(bytes);
+                    bytes.len()
+                })
+            });
+            let read = match mapped {
+                Some(len) => len,
+                None => self.storage.fd.read_at(&mut self.buffer, self.offset)?,
+            };
             self.offset += read as u64;
             self.len = read;
             self.pos = 0;
@@ -423,6 +466,113 @@ mod test {
         assert_eq!(
             freelist_entries_for_kb(NonZero::<usize>::MAX).get(),
             usize::MAX / FREE_LIST_CACHE_ENTRY_SIZE
+        );
+    }
+
+    fn open(tf: &NamedTempFile, truncate: bool) -> Result<FileBacked, FileIoError> {
+        FileBacked::new(
+            tf.path().to_owned(),
+            nonzero!(10usize),
+            nonzero!(10usize),
+            truncate,
+            false,
+            CacheReadStrategy::WritesOnly,
+        )
+    }
+
+    #[test]
+    fn lock_precedes_truncate_and_maps_track_recycled_areas() {
+        let tf = NamedTempFile::new().unwrap();
+        let fb = open(&tf, false).unwrap();
+        let addr = LinearAddress::new(4096).unwrap();
+        tf.as_file().write_all_at(b"old", addr.get()).unwrap();
+        let value = || fb.with_mapped_bytes(addr, 3, <[u8]>::to_vec);
+        assert_eq!(value(), None);
+        fb.lock().unwrap();
+        assert_eq!(value().as_deref(), Some(b"old".as_slice()));
+        assert_eq!(
+            open(&tf, true).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(value().as_deref(), Some(b"old".as_slice()));
+        assert_eq!(fb.with_mapped_bytes(addr, usize::MAX, |_| ()), None);
+        assert_eq!(
+            fb.with_mapped_bytes(LinearAddress::new(16).unwrap(), 1, |_| ()),
+            None
+        );
+
+        // During a write, pread remains available but the mapping must not be borrowed.
+        let maps = fb.locked_mappings().unwrap();
+        maps.write(&fb.fd, addr.get(), 3, || assert_eq!(value(), None));
+        maps.write_batch(&fb.fd, || assert_eq!(value(), None));
+        fb.write(addr.get(), b"new").unwrap();
+        assert_eq!(value().as_deref(), Some(b"new".as_slice()));
+        fb.set_len(addr.get()).unwrap();
+        assert_eq!(value(), None);
+        fb.set_len(addr.get() + 3).unwrap();
+        assert_eq!(value(), Some(vec![0; 3]));
+    }
+
+    #[test]
+    fn in_flight_borrow_excludes_area_reuse() {
+        let tf = NamedTempFile::new().unwrap();
+        let fb = open(&tf, true).unwrap();
+        let addr = LinearAddress::new(4096).unwrap();
+        fb.set_len(8192).unwrap();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let writer = &fb;
+            fb.with_mapped_bytes(addr, 4096, |old| {
+                scope.spawn(move || {
+                    tx.send(()).unwrap();
+                    writer.write(addr.get(), &[7; 4096]).unwrap();
+                });
+                rx.recv().unwrap();
+                assert_eq!(old, &[0; 4096]);
+            })
+            .unwrap();
+        });
+        fb.with_mapped_bytes(addr, 4096, |new| assert_eq!(new, &[7; 4096]))
+            .unwrap();
+    }
+
+    #[test]
+    fn growth_and_segment_boundaries() {
+        let tf = NamedTempFile::new().unwrap();
+        let fb = open(&tf, true).unwrap();
+        fb.lock().unwrap();
+        let boundary = mapped::SEGMENT;
+        let start = LinearAddress::new(boundary - 16).unwrap();
+        let end = LinearAddress::new(boundary).unwrap();
+        let data = [42u8; 32];
+        fb.write(start.get(), &data).unwrap();
+        assert_eq!(fb.with_mapped_bytes(start, 32, |_| ()), None);
+        for addr in [start, end] {
+            assert_eq!(
+                fb.with_mapped_bytes(addr, 16, <[u8]>::to_vec),
+                Some(vec![42; 16])
+            );
+        }
+        let mut buf = [0; 32];
+        fb.stream_from(start.get())
+            .unwrap()
+            .read_exact(&mut buf)
+            .unwrap();
+        assert_eq!(buf, data);
+
+        // A small new tail is readable before it is worth remapping.
+        fb.write(boundary + 16, &data).unwrap();
+        assert_eq!(fb.with_mapped_bytes(end, 48, |_| ()), None);
+        let mut from_tail = [0; 48];
+        fb.stream_from(boundary)
+            .unwrap()
+            .read_exact(&mut from_tail)
+            .unwrap();
+        assert_eq!(from_tail, [42; 48]);
+        fb.write(boundary + (2 << 20), &data).unwrap();
+        assert_eq!(
+            fb.with_mapped_bytes(end, 48, <[u8]>::to_vec),
+            Some(vec![42; 48])
         );
     }
 
