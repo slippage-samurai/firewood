@@ -116,7 +116,7 @@ impl<'a> Plan<'a> {
             // A clean reference belongs to another area. Never absorb it
             // without retiring that area in the revision's deleted list.
             let Child::Node(n) = child else { return None };
-            self.visit(n, here + 1)?;
+            crate::ensure_stack(|| self.visit(n, here + 1))?;
         }
         Some(())
     }
@@ -487,7 +487,8 @@ impl<'a> View<'a> {
         let mut offset = 0;
         for group in keys.chunk_by(|a, b| a[split] == b[split]) {
             let n = PathComponent::try_new(group[0][split]).ok_or_else(invalid)?;
-            let child = self.tree(group, first + offset, split + 1, mutable)?;
+            let child =
+                crate::ensure_stack(|| self.tree(group, first + offset, split + 1, mutable))?;
             children[n] = Some(if mutable {
                 Child::Node(child)
             } else {
@@ -503,5 +504,84 @@ impl<'a> View<'a> {
             children,
             value: None,
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair(value_len: usize) -> Node {
+        let mut children = Children::new();
+        for i in [0u8, 15] {
+            children[PathComponent::try_new(i).unwrap()] =
+                Some(Child::Node(Node::Leaf(LeafNode {
+                    partial_path: Path::new(),
+                    value: vec![i; value_len].into_boxed_slice(),
+                })));
+        }
+        Node::Branch(Box::new(BranchNode {
+            partial_path: Path::new(),
+            value: None,
+            children,
+        }))
+    }
+
+    fn encode(node: &Node) -> Pack {
+        let mut builder = Builder::plan(node, 127).unwrap();
+        for (n, child) in node.as_branch().unwrap().children.iter_present() {
+            let Child::Node(leaf) = child else {
+                unreachable!()
+            };
+            let mut prefix = Path::from([0; 127]);
+            prefix.0.push(n.as_u8());
+            builder.push(leaf, &prefix).unwrap();
+            assert_eq!(builder.leaf_hash(), hash_node::<EthHash>(leaf, &prefix));
+        }
+        builder.finish().unwrap()
+    }
+
+    #[test]
+    fn full_pack_splits_and_shrinks() {
+        let max = (LIMIT - HEADER - 6) / 2;
+        let root = pair(max);
+        let large = encode(&root);
+        assert_eq!(large.bytes.len(), LIMIT);
+        assert_eq!(large.expand(true).unwrap(), root);
+        assert!(Builder::plan(&pair(max + 1), 127).is_none());
+        let small = encode(&pair(2));
+        assert!(small.bytes[0] < large.bytes[0]);
+        for pack in [small, large] {
+            assert!(matches!(pack.lookup(&[15]).unwrap(),Lookup::Value(Some(v)) if v[0]==15));
+            assert!(matches!(pack.lookup(&[7]).unwrap(), Lookup::Value(None)));
+            assert!(matches!(pack.lookup(&[0, 0]).unwrap(), Lookup::Value(None)));
+            let read = Pack::read(
+                AreaIndex::try_from(pack.bytes[0]).unwrap(),
+                &mut &pack.bytes[1..],
+            )
+            .unwrap();
+            assert_eq!(pack, read);
+        }
+    }
+
+    #[test]
+    fn reject_invalid_directory_and_truncated_payload() {
+        let mut pack = encode(&pair(1));
+        for cut in 0..pack.bytes.len() {
+            assert!(lookup(&pack.bytes[..cut], &[0]).is_err());
+        }
+        for (idx, byte) in [
+            (1, 255),
+            (4, 255),
+            (6, 0xf0),
+            (7, 1),
+            (8, 0x80),
+            (9, 0xf1),
+            (10, 0),
+        ] {
+            let old = std::mem::replace(&mut pack.bytes[idx], byte);
+            assert!(pack.expand(true).is_err(), "accepted invalid byte {idx}");
+            pack.bytes[idx] = old;
+        }
     }
 }

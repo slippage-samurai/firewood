@@ -102,14 +102,14 @@ impl MaybePersistedNode {
     /// # Errors
     /// Returns a storage error on an unreadable or corrupt area.
     pub fn lookup<S: NodeReader>(&self, storage: &S, key: &[u8]) -> Result<Lookup, FileIoError> {
-        let pack = match &*self.0.lock() {
-            MaybePersisted::Packed(_, p) => Arc::clone(p),
-            MaybePersisted::Persisted(a) => return storage.read_for_lookup(*a, key),
-            MaybePersisted::Unpersisted(n) | MaybePersisted::Allocated(_, n) => {
-                return Ok(Lookup::Node(n.clone()));
+        let state = self.0.lock().clone();
+        match state {
+            MaybePersisted::Packed(_, p) => p.lookup(key).map_err(pack::error),
+            MaybePersisted::Persisted(addr) => storage.read_for_lookup(addr, key),
+            MaybePersisted::Allocated(_, node) | MaybePersisted::Unpersisted(node) => {
+                Ok(Lookup::Node(node))
             }
-        };
-        pack.lookup(key).map_err(pack::error)
+        }
     }
 
     /// Converts this `MaybePersistedNode` to a `SharedNode` by reading from the appropriate source.
@@ -127,11 +127,11 @@ impl MaybePersistedNode {
     /// - `Ok(SharedNode)` contains the node if successfully retrieved
     /// - `Err(FileIoError)` if there was an error reading from storage
     pub fn as_shared_node<S: NodeReader>(&self, storage: &S) -> Result<SharedNode, FileIoError> {
-        match &*self.0.lock() {
-            MaybePersisted::Allocated(_, node) | MaybePersisted::Unpersisted(node) => {
-                Ok(node.clone())
-            }
-            MaybePersisted::Persisted(address) => storage.read_node(*address),
+        // Never serialize independent readers behind a page fault or proof expansion.
+        let state = self.0.lock().clone();
+        match state {
+            MaybePersisted::Allocated(_, node) | MaybePersisted::Unpersisted(node) => Ok(node),
+            MaybePersisted::Persisted(address) => storage.read_node(address),
             MaybePersisted::Packed(_, p) => {
                 p.expand(false).map(SharedNode::new).map_err(pack::error)
             }
@@ -163,15 +163,9 @@ impl MaybePersistedNode {
                     Ok(shared.deref().clone())
                 }
             },
-            Err(arc) => match &*arc.lock() {
-                MaybePersisted::Unpersisted(shared_node)
-                | MaybePersisted::Allocated(_, shared_node) => Ok(shared_node.deref().clone()),
-                MaybePersisted::Packed(_, p) => p.expand(false).map_err(pack::error),
-                MaybePersisted::Persisted(address) => {
-                    let shared = storage.read_node(*address)?;
-                    Ok(shared.deref().clone())
-                }
-            },
+            Err(arc) => Self(arc)
+                .as_shared_node(storage)
+                .map(triomphe::Arc::unwrap_or_clone),
         }
     }
     /// Returns the linear address of the node if it is persisted on disk.
@@ -306,7 +300,7 @@ impl Display for MaybePersistedNode {
 /// - `Unpersisted(SharedNode)`: The node is currently in memory
 /// - `Allocated(LinearAddress, SharedNode)`: The node is allocated on disk but being flushed to disk
 /// - `Persisted(LinearAddress)`: The node is currently on disk at the specified address
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum MaybePersisted {
     Packed(Option<LinearAddress>, Arc<Pack>),
     Unpersisted(SharedNode),
