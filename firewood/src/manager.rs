@@ -760,9 +760,28 @@ impl<H: HashMode> RevisionManager<H> {
     /// the latest committed revision.
     pub fn close(self) -> Result<(), RevisionManagerError> {
         let current_revision = self.current_revision();
+        let storage = Arc::clone(current_revision.storage());
         self.persist_worker
             .close(current_revision)
-            .map_err(RevisionManagerError::PersistError)
+            .map_err(RevisionManagerError::PersistError)?;
+        if !H::ALGORITHM.is_ethereum() {
+            return Ok(());
+        }
+
+        // Only the newest root survives reopen. The worker has drained
+        // evictions, but the live retention window still owns deletion logs.
+        // A view can outlive the database. Stop at the first pinned parent.
+        drop(self.proposals);
+        drop(self.by_hash);
+        let mut header = NodeStoreHeader::read_from_storage(storage.as_ref(), H::ALGORITHM)?;
+        for revision in self.in_memory_revisions.into_inner() {
+            let Ok(store) = Arc::try_unwrap(revision) else {
+                break;
+            };
+            store.reap_deleted(&mut header)?;
+        }
+        header.flush_to(storage.as_ref())?;
+        Ok(())
     }
 }
 
@@ -1087,6 +1106,41 @@ mod tests {
 
         let _manager = RevisionManager::<MerkleDbHash>::new(config).unwrap();
         assert!(db_dir.path().join("root_store").is_dir());
+    }
+
+    #[test]
+    fn closed_ethereum_store_has_no_orphan_packs() {
+        use crate::api::Db as _;
+        use crate::api::Proposal as _;
+        use crate::db::BatchOp;
+        use crate::db::Db;
+        use crate::db::DbConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DbConfig::builder()
+            .manager(RevisionManagerConfig::builder().max_revisions(8).build())
+            .build();
+        for value in 1..=4u8 {
+            let db = Db::<EthHash>::new(dir.path(), cfg.clone()).unwrap();
+            let batch: Vec<_> = (0..64u8)
+                .map(|i| {
+                    let mut key = [0u8; 32];
+                    key[0] = i;
+                    BatchOp::Put {
+                        key,
+                        value: [value],
+                    }
+                })
+                .collect();
+            db.propose(batch).unwrap().commit().unwrap();
+            db.close().unwrap();
+        }
+        let db = Db::<EthHash>::new(dir.path(), cfg).unwrap();
+        let report = db.check(CheckOpt {
+            hash_check: true,
+            progress_bar: None,
+        });
+        assert_eq!(report.errors, []);
+        db.close().unwrap();
     }
 
     #[test]
