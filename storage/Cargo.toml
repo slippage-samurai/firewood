@@ -75,6 +75,8 @@ sha2.workspace = true
 io-uring = { version = "0.7.16", optional = true }
 
 [features]
+# Offline snapshot writers only. Readers always accept the full format.
+dense-snapshots = []
 logger = ["log", "firewood-metrics/logger"]
 io-uring = ["dep:io-uring"]
 test_utils = ["dep:metrics-util", "dep:rand"]
