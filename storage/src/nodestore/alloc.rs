@@ -366,26 +366,67 @@ impl<'a, S: ReadableStorage> NodeAllocator<'a, S> {
                 *free_stored_area_addr = free_head.next_free_block;
             }
 
-            firewood_counter!(SPACE_REUSED, "index" => index_name(index)).increment(index.size());
-
             // Return the address of the newly allocated block.
             trace!("Allocating from free list: addr: {address:?}, size: {index}");
             return Ok(Some(address));
         }
 
         trace!("No free blocks of sufficient size {index} found");
-        firewood_counter!(SPACE_FROM_END, "index" => index_name(index)).increment(index.size());
         Ok(None)
     }
 
     fn allocate_from_end(&mut self, index: AreaIndex) -> Result<LinearAddress, FileIoError> {
         let area_size = index.size();
+        firewood_counter!(SPACE_FROM_END, "index" => index_name(index)).increment(area_size);
         let addr = LinearAddress::new(self.header.size()).expect("node store size can't be 0");
         self.header
             .set_size(self.header.size().saturating_add(area_size));
         debug_assert!(addr.is_aligned());
         trace!("Allocating from end: addr: {addr:?}, size: {index}");
         Ok(addr)
+    }
+}
+
+impl<S: WritableStorage> NodeAllocator<'_, S> {
+    // Live writes cannot reuse a retired dense pack above the live limit.
+    // Keep exact matches cheap and only subdivide on a miss. The donor's
+    // free-list link stays intact until the ordinary batch write.
+    fn split_dense_pack(
+        &mut self,
+        wanted: AreaIndex,
+    ) -> Result<Option<LinearAddress>, FileIoError> {
+        let size = wanted.size();
+        let limit = crate::pack::LIVE_LIMIT as u64;
+        // From 128 onward, every remainder from a 512-byte multiple is
+        // itself a valid pack class. Smaller requests use their own lists.
+        if cfg!(feature = "dense-snapshots") || !wanted.is_pack() || !(128..=limit).contains(&size)
+        {
+            return Ok(None);
+        }
+        let first = AreaIndex::for_pack(limit.saturating_add(1)).map_err(crate::pack::error)?;
+        let Some(donor) = (first.get()..)
+            .map_while(AreaIndex::new)
+            .find(|&i| self.header.free_lists()[i].is_some())
+        else {
+            return Ok(None);
+        };
+        let Some(addr) = self.allocate_from_freed(donor)? else {
+            return Ok(None);
+        };
+        let mut offset = size;
+        while offset < donor.size() {
+            let part = size.min(donor.size().saturating_sub(offset));
+            let class = AreaIndex::for_pack(part).map_err(crate::pack::error)?;
+            if class.size() != part {
+                return Err(crate::pack::error(Error::other("inexact pack remainder")));
+            }
+            let tail = addr
+                .advance(offset)
+                .ok_or_else(|| crate::pack::error(Error::other("pack address overflow")))?;
+            self.link_free(tail, class)?;
+            offset = offset.saturating_add(part);
+        }
+        Ok(Some(addr))
     }
 
     /// Returns an address that can be used to store the given `node` and updates
@@ -420,11 +461,16 @@ impl<'a, S: ReadableStorage> NodeAllocator<'a, S> {
                 .file_io_error(e, 0, Some("allocate_node".to_owned()))
         })?;
 
-        // Attempt to allocate from a free list.
-        // If we can't allocate from a free list, allocate past the existing
-        // of the ReadableStorage.
-        let addr = match self.allocate_from_freed(area_index)? {
-            Some(addr) => addr,
+        let mut reusable = self.allocate_from_freed(area_index)?;
+        if reusable.is_none() {
+            reusable = self.split_dense_pack(area_index)?;
+        }
+        let addr = match reusable {
+            Some(addr) => {
+                firewood_counter!(SPACE_REUSED, "index" => index_name(area_index))
+                    .increment(area_index.size());
+                addr
+            }
             None => self.allocate_from_end(area_index)?,
         };
 
@@ -434,9 +480,7 @@ impl<'a, S: ReadableStorage> NodeAllocator<'a, S> {
 
         Ok((addr, area_index))
     }
-}
 
-impl<S: WritableStorage> NodeAllocator<'_, S> {
     /// Deletes the `Node` and updates the header of the allocator.
     /// Nodes that are not persisted are just dropped.
     ///
@@ -455,7 +499,14 @@ impl<S: WritableStorage> NodeAllocator<'_, S> {
         firewood_counter!(SPACE_FREED, "index" => index_name(area_size_index))
             .increment(area_size_index.size());
 
-        // The area that contained the node is now free.
+        self.link_free(addr, area_size_index)
+    }
+
+    fn link_free(
+        &mut self,
+        addr: LinearAddress,
+        area_size_index: AreaIndex,
+    ) -> Result<(), FileIoError> {
         let mut stored_area_bytes = Vec::new();
         FreeArea::new(self.header.free_lists()[area_size_index])
             .as_bytes(area_size_index, &mut stored_area_bytes);
@@ -1184,6 +1235,55 @@ mod tests {
         assert_ne!(address, other);
         assert_eq!(alloc.allocate_node(&record).unwrap(), (address, class));
         assert!(reopened.free_lists()[class].is_none());
+    }
+
+    #[cfg(not(feature = "dense-snapshots"))]
+    #[test]
+    fn a_split_snapshot_pack_tiles_the_original_area_after_reopen() {
+        for large in (4608..=16384).step_by(512) {
+            for small in [128, 256, 512, 768]
+                .into_iter()
+                .chain((1024..=4096).step_by(512))
+            {
+                let storage = MemStore::new(Vec::new());
+                let mut header = NodeStoreHeader::new(EthHash::ALGORITHM);
+                let mut alloc = NodeAllocator::new(&storage, &mut header);
+                let record = |size: u64| {
+                    let mut data = vec![0; size as usize];
+                    data[0] = AreaIndex::for_pack(size).unwrap().get();
+                    data
+                };
+                let original = record(large);
+                let (start, _) = alloc.allocate_node(&original).unwrap();
+                storage.write(start.get(), &original).unwrap();
+                alloc.delete_node(start.into()).unwrap();
+                let part = record(small);
+                assert_eq!(alloc.allocate_node(&part).unwrap().0, start);
+                alloc.flush_freelist().unwrap();
+                storage.write(start.get(), &part).unwrap();
+                header.flush_to(&storage).unwrap();
+
+                let mut reopened =
+                    NodeStoreHeader::read_from_storage(&storage, EthHash::ALGORITHM).unwrap();
+                let mut alloc = NodeAllocator::new(&storage, &mut reopened);
+                let end = start.get() + large;
+                let mut spans = vec![(start.get(), small)];
+                for offset in (small..large).step_by(small as usize) {
+                    let len = small.min(large - offset);
+                    let (addr, class) = alloc.allocate_node(&record(len)).unwrap();
+                    spans.push((addr.get(), class.size()));
+                }
+                spans.sort_unstable();
+                let mut cursor = start.get();
+                for (addr, len) in spans {
+                    assert_eq!(addr, cursor);
+                    cursor += len;
+                }
+                assert_eq!(cursor, end);
+                assert_eq!(reopened.size(), end);
+                assert_eq!(reopened.free_lists(), &FreeLists::new());
+            }
+        }
     }
 
     #[test]

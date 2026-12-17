@@ -39,6 +39,7 @@ use crate::rlp::encode_list;
 use crate::rlp::replace_list_field;
 
 pub(crate) const LIMIT: usize = 16 * 1024;
+pub(crate) const LIVE_LIMIT: usize = 4096;
 
 // Keep the snapshot cut until an update visits it. Live writes hash every
 // row of a dirty pack. Account edits also pay for each contract's storage
@@ -49,7 +50,7 @@ const fn write_limit(end: usize) -> usize {
     } else if end == 64 {
         1024
     } else {
-        4096
+        LIVE_LIMIT
     }
 }
 const HEADER: usize = 6;
