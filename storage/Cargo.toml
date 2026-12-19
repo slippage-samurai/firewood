@@ -75,7 +75,7 @@ sha2.workspace = true
 io-uring = { version = "0.7.16", optional = true }
 
 [features]
-# Offline snapshot writers only. Readers always accept the full format.
+# Compatibility flag. All writers use the same pack limit.
 dense-snapshots = []
 logger = ["log", "firewood-metrics/logger"]
 io-uring = ["dep:io-uring"]

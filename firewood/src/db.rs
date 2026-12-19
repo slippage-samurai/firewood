@@ -1024,6 +1024,7 @@ mod test {
     use firewood_storage::CheckerError;
     use firewood_storage::EthHash;
     use firewood_storage::HashMode;
+    use firewood_storage::HashedNodeReader;
     use firewood_storage::LinearAddress;
     use firewood_storage::MaybePersistedNode;
     use firewood_storage::MerkleDbHash;
@@ -2248,7 +2249,6 @@ mod test {
             .build();
         let db = TestDb::<H>::new_with_config(cfg);
 
-        // Overwrite one key with a one-byte value and return the high watermark.
         let commit = |value: u8| {
             let batch = vec![BatchOp::Put {
                 key: b"key".to_vec(),
@@ -2256,40 +2256,17 @@ mod test {
             }];
             db.propose(batch).unwrap().commit().unwrap();
             db.manager.wait_persisted();
-            db.check(CheckOpt {
-                hash_check: false,
-                progress_bar: None,
-            })
-            .db_stats
-            .high_watermark
+            db.manager.current_revision().root_address().unwrap()
         };
 
-        // Until the first reap, nothing is free, so every commit grows the file.
-        let first_watermark = commit(0);
-        let second_watermark = commit(1);
-        assert!(
-            second_watermark > first_watermark,
-            "the second commit reused an area while every revision was still retained"
-        );
-        let third_watermark = commit(2);
-        assert!(
-            third_watermark > second_watermark,
-            "the third commit reused an area while every revision was still retained"
-        );
-
-        // The third commit reaped the oldest revision, which freed nothing. The
-        // fourth reaps the first revision after it is persisted, so it still
-        // grows the file and the fifth reuses the freed area.
-        let fourth_watermark = commit(3);
-        assert!(
-            fourth_watermark > third_watermark,
-            "the fourth commit reused an area before its reap freed one"
-        );
-        let fifth_watermark = commit(4);
-        assert_eq!(
-            fifth_watermark, fourth_watermark,
-            "the fifth commit grew the file instead of reusing the freed area"
-        );
+        // The file reserves many slots up front. Only the actual addresses
+        // distinguish fresh allocation from reuse within that first batch.
+        let first = commit(0);
+        let second = commit(1);
+        let third = commit(2);
+        let fourth = commit(3);
+        assert!(first < second && second < third && third < fourth);
+        assert_eq!(commit(4), first);
     }
 
     #[test]
@@ -2754,13 +2731,13 @@ mod test {
         db.db.take().unwrap().close().unwrap();
         let path = db.path().join(crate::manager::DB_FILE_NAME);
         let mut bytes = std::fs::read(&path).unwrap();
-        let magic = bytes.first_chunk_mut::<16>().unwrap();
-        assert_eq!(magic, b"firewood-9000-v1");
-        *magic = *b"firewood-v1-hfix";
-        std::fs::write(&path, &bytes).unwrap();
-
-        assert!(Db::<H>::new(db.path(), DbConfig::builder().build()).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(bytes.first_chunk::<16>().unwrap(), b"firewood-9000-v2");
+        for magic in [b"firewood-v1-hfix", b"firewood-9000-v1"] {
+            *bytes.first_chunk_mut::<16>().unwrap() = *magic;
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(Db::<H>::new(db.path(), DbConfig::builder().build()).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[hash_mode]

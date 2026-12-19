@@ -6,12 +6,8 @@
 //! This module handles memory allocation and space management for nodes in the nodestore's
 //! linear storage, implementing a malloc-like free space management system.
 //!
-//! ### Area Sizes
-//! Ordinary nodes have 23 size classes from 16 bytes to 16MB:
-//! - Small sizes (16, 32, 64, 96, 128, 256, 512, 768, 1024 bytes) for common nodes
-//! - Power-of-two larger sizes (2KB, 4KB, 8KB, ..., 16MB) for larger data
-//!
-//! Packed subtrees have independent classes from 64 bytes to 16 KiB.
+//! Branches, leaves and packs each have independent size classes. A class
+//! consumes its own retired slots first, then its current contiguous batch.
 //!
 //! ### Storage Format
 //! Each stored area follows this layout:
@@ -360,7 +356,13 @@ impl<'a, S: ReadableStorage> NodeAllocator<'a, S> {
                 *free_stored_area_addr = free_head;
             } else {
                 let (free_head, read_index) = FreeArea::from_storage(self.storage, address)?;
-                debug_assert_eq!(read_index, index);
+                if read_index != index {
+                    return Err(self.io_error(
+                        Error::new(ErrorKind::InvalidData, "wrong free list class"),
+                        address.get(),
+                        None,
+                    ));
+                }
 
                 // Update the free list to point to the next free block.
                 *free_stored_area_addr = free_head.next_free_block;
@@ -378,57 +380,13 @@ impl<'a, S: ReadableStorage> NodeAllocator<'a, S> {
     fn allocate_from_end(&mut self, index: AreaIndex) -> Result<LinearAddress, FileIoError> {
         let area_size = index.size();
         firewood_counter!(SPACE_FROM_END, "index" => index_name(index)).increment(area_size);
-        let addr = LinearAddress::new(self.header.size()).expect("node store size can't be 0");
         self.header
-            .set_size(self.header.size().saturating_add(area_size));
-        debug_assert!(addr.is_aligned());
-        trace!("Allocating from end: addr: {addr:?}, size: {index}");
-        Ok(addr)
+            .allocate_fresh(index)
+            .map_err(|e| self.io_error(e, self.header.size(), None))
     }
 }
 
 impl<S: WritableStorage> NodeAllocator<'_, S> {
-    // Live writes cannot reuse a retired dense pack above the live limit.
-    // Keep exact matches cheap and only subdivide on a miss. The donor's
-    // free-list link stays intact until the ordinary batch write.
-    fn split_dense_pack(
-        &mut self,
-        wanted: AreaIndex,
-    ) -> Result<Option<LinearAddress>, FileIoError> {
-        let size = wanted.size();
-        let limit = crate::pack::LIVE_LIMIT as u64;
-        // From 128 onward, every remainder from a 512-byte multiple is
-        // itself a valid pack class. Smaller requests use their own lists.
-        if cfg!(feature = "dense-snapshots") || !wanted.is_pack() || !(128..=limit).contains(&size)
-        {
-            return Ok(None);
-        }
-        let first = AreaIndex::for_pack(limit.saturating_add(1)).map_err(crate::pack::error)?;
-        let Some(donor) = (first.get()..)
-            .map_while(AreaIndex::new)
-            .find(|&i| self.header.free_lists()[i].is_some())
-        else {
-            return Ok(None);
-        };
-        let Some(addr) = self.allocate_from_freed(donor)? else {
-            return Ok(None);
-        };
-        let mut offset = size;
-        while offset < donor.size() {
-            let part = size.min(donor.size().saturating_sub(offset));
-            let class = AreaIndex::for_pack(part).map_err(crate::pack::error)?;
-            if class.size() != part {
-                return Err(crate::pack::error(Error::other("inexact pack remainder")));
-            }
-            let tail = addr
-                .advance(offset)
-                .ok_or_else(|| crate::pack::error(Error::other("pack address overflow")))?;
-            self.link_free(tail, class)?;
-            offset = offset.saturating_add(part);
-        }
-        Ok(Some(addr))
-    }
-
     /// Returns an address that can be used to store the given `node` and updates
     /// `self.header` to reflect the allocation. Doesn't actually write the node to storage.
     /// Also returns the index of the free list the node was allocated from.
@@ -441,31 +399,25 @@ impl<S: WritableStorage> NodeAllocator<'_, S> {
         node: &[u8],
     ) -> Result<(LinearAddress, AreaIndex), FileIoError> {
         let stored_area_size = node.len() as u64;
-        let area_index = match node.first().copied().and_then(AreaIndex::new) {
-            Some(index) if index.is_pack() => {
-                AreaIndex::for_pack(stored_area_size).and_then(|class| {
-                    if class == index {
-                        Ok(class)
-                    } else {
-                        Err(Error::new(
-                            ErrorKind::InvalidData,
-                            "incorrect pack area index",
-                        ))
-                    }
-                })
-            }
-            _ => AreaIndex::from_size(stored_area_size),
+        let declared = node.first().copied().and_then(AreaIndex::new);
+        let area_index = if declared.is_some_and(AreaIndex::is_pack) {
+            AreaIndex::for_pack(stored_area_size)
+        } else {
+            AreaIndex::for_node(
+                stored_area_size,
+                node.get(1).is_some_and(|tag| tag & 1 != 0),
+            )
         }
-        .map_err(|e| {
-            self.storage
-                .file_io_error(e, 0, Some("allocate_node".to_owned()))
-        })?;
+        .map_err(|e| self.io_error(e, 0, Some("allocate_node".to_owned())))?;
+        if Some(area_index) != declared {
+            return Err(self.io_error(
+                Error::new(ErrorKind::InvalidData, "incorrect record area index"),
+                0,
+                None,
+            ));
+        }
 
-        let mut reusable = self.allocate_from_freed(area_index)?;
-        if reusable.is_none() {
-            reusable = self.split_dense_pack(area_index)?;
-        }
-        let addr = match reusable {
+        let addr = match self.allocate_from_freed(area_index)? {
             Some(addr) => {
                 firewood_counter!(SPACE_REUSED, "index" => index_name(area_index))
                     .increment(area_index.size());
@@ -1216,7 +1168,7 @@ mod tests {
     fn pack_reuses_only_its_own_free_list_after_reopen() {
         let storage = MemStore::new(Vec::new());
         let mut header = NodeStoreHeader::new(EthHash::ALGORITHM);
-        let class = AreaIndex::for_pack(64).unwrap();
+        let class = AreaIndex::for_pack(96).unwrap();
         let mut record = [0; 64];
         record[0] = class.get();
         let mut alloc = NodeAllocator::new(&storage, &mut header);
@@ -1229,7 +1181,9 @@ mod tests {
         let mut reopened =
             NodeStoreHeader::read_from_storage(&storage, EthHash::ALGORITHM).unwrap();
         let mut alloc = NodeAllocator::new(&storage, &mut reopened);
-        let (other, node) = alloc.allocate_node(&[0; 64]).unwrap();
+        let mut leaf = [1; 96];
+        leaf[0] = AreaIndex::for_node(96, true).unwrap().get();
+        let (other, node) = alloc.allocate_node(&leaf).unwrap();
         assert_eq!(node.size(), class.size());
         assert!(!node.is_pack());
         assert_ne!(address, other);
@@ -1237,62 +1191,50 @@ mod tests {
         assert!(reopened.free_lists()[class].is_none());
     }
 
-    #[cfg(not(feature = "dense-snapshots"))]
     #[test]
-    fn a_split_snapshot_pack_tiles_the_original_area_after_reopen() {
-        for large in (4608..=16384).step_by(512) {
-            for small in [128, 256, 512, 768]
-                .into_iter()
-                .chain((1024..=4096).step_by(512))
-            {
-                let storage = MemStore::new(Vec::new());
-                let mut header = NodeStoreHeader::new(EthHash::ALGORITHM);
-                let mut alloc = NodeAllocator::new(&storage, &mut header);
-                let record = |size: u64| {
-                    let mut data = vec![0; size as usize];
-                    data[0] = AreaIndex::for_pack(size).unwrap().get();
-                    data
-                };
-                let original = record(large);
-                let (start, _) = alloc.allocate_node(&original).unwrap();
-                storage.write(start.get(), &original).unwrap();
-                alloc.delete_node(start.into()).unwrap();
-                let part = record(small);
-                assert_eq!(alloc.allocate_node(&part).unwrap().0, start);
-                alloc.flush_freelist().unwrap();
-                storage.write(start.get(), &part).unwrap();
-                header.flush_to(&storage).unwrap();
-
-                let mut reopened =
-                    NodeStoreHeader::read_from_storage(&storage, EthHash::ALGORITHM).unwrap();
-                let mut alloc = NodeAllocator::new(&storage, &mut reopened);
-                let end = start.get() + large;
-                let mut spans = vec![(start.get(), small)];
-                for offset in (small..large).step_by(small as usize) {
-                    let len = small.min(large - offset);
-                    let (addr, class) = alloc.allocate_node(&record(len)).unwrap();
-                    spans.push((addr.get(), class.size()));
-                }
-                spans.sort_unstable();
-                let mut cursor = start.get();
-                for (addr, len) in spans {
-                    assert_eq!(addr, cursor);
-                    cursor += len;
-                }
-                assert_eq!(cursor, end);
-                assert_eq!(reopened.size(), end);
-                assert_eq!(reopened.free_lists(), &FreeLists::new());
+    fn refill_classes_stay_isolated_on_reopen() {
+        let storage = MemStore::new(Vec::new());
+        let mut header = NodeStoreHeader::new(EthHash::ALGORITHM);
+        let mut alloc = NodeAllocator::new(&storage, &mut header);
+        let mut records = Vec::new();
+        for class in (0..).map_while(AreaIndex::new) {
+            assert!(class.refill_bytes().is_multiple_of(4096));
+            assert!(class.refill_bytes().is_multiple_of(class.size()));
+            if class.size() > 16384 {
+                continue;
             }
+            let mut record = vec![0; class.size() as usize];
+            record[0] = class.get();
+            record[1] = u8::from(AreaIndex::for_node(class.size(), true).unwrap() == class);
+            let (addr, actual) = alloc.allocate_node(&record).unwrap();
+            assert_eq!(class, actual);
+            assert!(addr.get().is_multiple_of(4096));
+            storage.write(addr.get(), &record).unwrap();
+            alloc.delete_node(addr.into()).unwrap();
+            records.push((record, addr, class));
         }
+        alloc.flush_freelist().unwrap();
+        header.flush_to(&storage).unwrap();
+        let mut reopened =
+            NodeStoreHeader::read_from_storage(&storage, EthHash::ALGORITHM).unwrap();
+        let mut alloc = NodeAllocator::new(&storage, &mut reopened);
+        for (record, addr, class) in records.into_iter().rev() {
+            assert_eq!(alloc.allocate_node(&record).unwrap(), (addr, class));
+            assert_eq!(
+                alloc.allocate_node(&record).unwrap(),
+                (addr.advance(class.size()).unwrap(), class)
+            );
+        }
+        assert_eq!(reopened.size(), header.size());
     }
 
     #[test]
     fn malformed_pack_cannot_consume_a_smaller_class() {
         let storage = MemStore::new(Vec::new());
         let mut header = NodeStoreHeader::new(EthHash::ALGORITHM);
-        let class = AreaIndex::for_pack(64).unwrap();
+        let class = AreaIndex::for_pack(96).unwrap();
         let mut alloc = NodeAllocator::new(&storage, &mut header);
-        let error = alloc.allocate_node(&[class.get(); 65]).unwrap_err();
+        let error = alloc.allocate_node(&[class.get(); 97]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert_eq!(header.size(), NodeStoreHeader::SIZE);
     }

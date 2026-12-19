@@ -39,20 +39,6 @@ use crate::rlp::encode_list;
 use crate::rlp::replace_list_field;
 
 pub(crate) const LIMIT: usize = 16 * 1024;
-pub(crate) const LIVE_LIMIT: usize = 4096;
-
-// Keep the snapshot cut until an update visits it. Live writes hash every
-// row of a dirty pack. Account edits also pay for each contract's storage
-// root, so split account branches earlier. All readers accept both sizes.
-const fn write_limit(end: usize) -> usize {
-    if cfg!(feature = "dense-snapshots") {
-        LIMIT
-    } else if end == 64 {
-        1024
-    } else {
-        LIVE_LIMIT
-    }
-}
 const HEADER: usize = 6;
 const STORAGE: u16 = 0x8000;
 
@@ -137,7 +123,7 @@ impl<'a> Plan<'a> {
                 }
             }
             self.rows += 1;
-            return (self.size <= write_limit(self.end)).then_some(());
+            return (self.size <= LIMIT).then_some(());
         }
         let Node::Branch(b) = node else { return None };
         if here > self.end || b.value.is_some() || b.children.count() < 2 {
@@ -580,10 +566,10 @@ mod tests {
 
     #[test]
     fn full_pack_splits_and_shrinks() {
-        let max = (write_limit(128) - HEADER - 6) / 2;
+        let max = (LIMIT - HEADER - 6) / 2;
         let root = pair(max);
         let large = encode(&root);
-        assert_eq!(large.bytes.len(), write_limit(128));
+        assert_eq!(large.bytes.len(), LIMIT);
         assert_eq!(large.expand(true).unwrap(), root);
         assert!(Builder::plan(&mut pair(max + 1), 127).is_none());
         let small = encode(&pair(2));

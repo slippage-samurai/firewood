@@ -626,13 +626,13 @@ mod test_linear_address_range_set {
 
     #[test]
     fn test_insert_area() {
-        let start = 2048;
+        let start = LinearAddressRangeSet::NODE_STORE_START_ADDR.get();
         let size = 1024;
 
         let start_addr = LinearAddress::new(start).unwrap();
         let end_addr = LinearAddress::new(start + size).unwrap();
 
-        let mut visited = LinearAddressRangeSet::new(0x1000).unwrap();
+        let mut visited = LinearAddressRangeSet::new(0x2000).unwrap();
         visited
             .insert_area(start_addr, size, TEST_PARENT)
             .expect("the given area should be within bounds");
@@ -646,7 +646,7 @@ mod test_linear_address_range_set {
 
     #[test]
     fn test_consecutive_areas_merge() {
-        let start1 = 2048;
+        let start1 = LinearAddressRangeSet::NODE_STORE_START_ADDR.get();
         let size1 = 1024;
         let start2 = start1 + size1;
         let size2 = 1024;
@@ -655,7 +655,7 @@ mod test_linear_address_range_set {
         let start2_addr = LinearAddress::new(start2).unwrap();
         let end2_addr = LinearAddress::new(start2 + size2).unwrap();
 
-        let mut visited = LinearAddressRangeSet::new(0x1000).unwrap();
+        let mut visited = LinearAddressRangeSet::new(0x2000).unwrap();
         visited
             .insert_area(start1_addr, size1, TEST_PARENT)
             .expect("the given area should be within bounds");
@@ -673,7 +673,7 @@ mod test_linear_address_range_set {
 
     #[test]
     fn test_intersecting_areas_will_fail() {
-        let start1 = 2048;
+        let start1 = LinearAddressRangeSet::NODE_STORE_START_ADDR.get();
         let size1 = 1024;
         let start2 = start1 + size1 - 1;
         let size2 = 1024;
@@ -686,7 +686,7 @@ mod test_linear_address_range_set {
             StoredAreaParent::TrieNode(TrieNodeParent::Parent(start1_addr, PathComponent::ALL[5]));
         let parent2 = StoredAreaParent::FreeList(FreeListParent::FreeListHead(area_index!(3)));
 
-        let mut visited = LinearAddressRangeSet::new(0x1000).unwrap();
+        let mut visited = LinearAddressRangeSet::new(0x2000).unwrap();
         visited
             .insert_area(start1_addr, size1, parent1)
             .expect("the given area should be within bounds");
@@ -700,7 +700,7 @@ mod test_linear_address_range_set {
         );
 
         // try inserting in opposite order
-        let mut visited2 = LinearAddressRangeSet::new(0x1000).unwrap();
+        let mut visited2 = LinearAddressRangeSet::new(0x2000).unwrap();
         visited2
             .insert_area(start2_addr, size2, parent2)
             .expect("the given area should be within bounds");
@@ -716,9 +716,9 @@ mod test_linear_address_range_set {
 
     #[test]
     fn test_complement() {
-        let start1 = 3000;
+        let start1 = 5000;
         let size1 = 1024;
-        let start2 = 4096;
+        let start2 = 6096;
         let size2 = 1024;
         let db_size = 0x2000;
 
@@ -750,8 +750,8 @@ mod test_linear_address_range_set {
 
     #[test]
     fn test_complement_with_full_range() {
-        let db_size = 0x1000;
-        let start = 2048;
+        let db_size = 0x2000;
+        let start = LinearAddressRangeSet::NODE_STORE_START_ADDR.get();
         let size = db_size - start;
 
         let mut visited = LinearAddressRangeSet::new(db_size).unwrap();

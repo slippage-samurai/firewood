@@ -18,7 +18,7 @@
 //!
 //! ## Storage Layout
 //!
-//! The header occupies the first 2048 bytes of storage:
+//! The header occupies the first 4096 bytes of storage:
 //! - Fixed size for alignment with disk block boundaries
 //! - Zero-padded to full size for consistent layout
 //! - Uses C-compatible representation for cross-language access
@@ -33,6 +33,7 @@ use bytemuck_derive::Zeroable;
 
 use super::alloc::FreeLists;
 use super::primitives::AREA_SIZES_HASH;
+use super::primitives::AreaIndex;
 use super::primitives::LinearAddress;
 use crate::NodeHashAlgorithm;
 use crate::TrieHash;
@@ -55,7 +56,7 @@ impl Version {
     /// Construct a [`Version`] instance for the current build of firewood.
     pub const fn new() -> Self {
         Self {
-            bytes: *b"firewood-9000-v1",
+            bytes: *b"firewood-9000-v2",
         }
     }
 
@@ -221,8 +222,7 @@ pub struct NodeStoreHeader {
     version: Version,
     /// always "1"; verifies endianness
     endian_test: u64,
-    /// Total allocated storage size (high water mark). New nodes are allocated
-    /// at this offset when the free list is empty, then this value is incremented.
+    /// End of the last reserved batch, including its unissued suffix.
     size: u64,
     /// Heads of the free lists for each area size class.
     ///
@@ -230,7 +230,7 @@ pub struct NodeStoreHeader {
     /// contains a pointer to the next free area of the same size, forming a linked list.
     ///
     /// When allocating a new node, the allocator first checks the appropriate free list.
-    /// If empty, it falls back to bumping `size`. Free lists are populated at commit time
+    /// If empty, it takes the next fresh slot. Free lists are populated at commit time
     /// during revision reaping, when deleted nodes from evicted revisions are reclaimed.
     free_lists: FreeLists,
     /// Disk address of the merkle trie root node, or `None` for an empty trie.
@@ -271,6 +271,10 @@ pub struct NodeStoreHeader {
     ///
     /// Example: `v0.0.18-31-ga6909f32f-modified`
     git_describe: GitDescribe,
+    // A new batch is one unissued interval. Avoid dirtying a page per
+    // free-list link and include both cursors in the root checkpoint.
+    fresh: FreeLists,
+    ends: FreeLists,
 }
 
 // Compile-time assertion that SIZE is large enough for the header. Does not work
@@ -281,7 +285,7 @@ impl NodeStoreHeader {
     /// The first SIZE bytes of the `ReadableStorage` are reserved for the
     /// [`NodeStoreHeader`].
     /// We also want it aligned to a disk block
-    pub const SIZE: u64 = 2048;
+    pub const SIZE: u64 = 4096;
 
     /// Reads the [`NodeStoreHeader`] from the start of the given storage.
     ///
@@ -370,6 +374,8 @@ impl NodeStoreHeader {
             root_hash: TrieHash::empty().into(),
             cargo_version: CargoVersion::INSTANCE,
             git_describe: GitDescribe::INSTANCE,
+            fresh: FreeLists::new(),
+            ends: FreeLists::new(),
         }
     }
 
@@ -385,7 +391,7 @@ impl NodeStoreHeader {
     /// - Area size hash matches the expected hash for the current build. This
     ///   prevents corrupting the allocation structures by changing area sizes.
     /// - Node hash algorithm flag matches the expected algorithm.
-    /// - The recorded high water mark is aligned to the minimum area size, is at
+    /// - The recorded high water mark is aligned to the batch page size, is at
     ///   least [`Self::SIZE`], and extends past `storage_size`, the length of
     ///   the underlying storage, by less than one maximum-size area. The last
     ///   area is not padded on disk, so the mark can exceed the length.
@@ -412,6 +418,7 @@ impl NodeStoreHeader {
 
         trace!("Checking size...");
         self.validate_size(storage_size)?;
+        self.validate_batches()?;
 
         if self.version.has_extended_header_fields() {
             debug!(
@@ -434,6 +441,78 @@ impl NodeStoreHeader {
     /// Set the size of the nodestore
     pub const fn set_size(&mut self, size: u64) {
         self.size = size;
+    }
+
+    pub(crate) fn allocate_fresh(&mut self, class: AreaIndex) -> Result<LinearAddress, Error> {
+        let start = if let Some(start) = self.fresh[class] {
+            start
+        } else {
+            let start =
+                LinearAddress::new(self.size).ok_or_else(|| invalid_data("zero batch start"))?;
+            let end = start
+                .advance(class.refill_bytes())
+                .ok_or_else(|| invalid_data("batch overflow"))?;
+            self.size = end.get();
+            self.ends[class] = Some(end);
+            start
+        };
+        let next = start
+            .advance(class.size())
+            .ok_or_else(|| invalid_data("slot overflow"))?;
+        if Some(next) == self.ends[class] {
+            self.ends[class] = None;
+            self.fresh[class] = None;
+        } else {
+            self.fresh[class] = Some(next);
+        }
+        Ok(start)
+    }
+
+    pub(crate) fn unissued(&self) -> impl Iterator<Item = (AreaIndex, LinearAddress, u64)> + '_ {
+        (0..).map_while(AreaIndex::new).filter_map(|class| {
+            let start = self.fresh[class]?;
+            let bytes = self.ends[class]?.get().checked_sub(start.get())?;
+            Some((class, start, bytes))
+        })
+    }
+
+    fn validate_batches(&self) -> Result<(), Error> {
+        let mut batches = Vec::new();
+        for class in (0..).map_while(AreaIndex::new) {
+            match (self.fresh[class], self.ends[class]) {
+                (None, None) => {}
+                (Some(next), Some(end)) => {
+                    let first = end
+                        .get()
+                        .checked_sub(class.refill_bytes())
+                        .ok_or_else(|| invalid_data("invalid batch start"))?;
+                    let remaining = end
+                        .get()
+                        .checked_sub(next.get())
+                        .ok_or_else(|| invalid_data("invalid batch cursor"))?;
+                    if first < Self::SIZE
+                        || !first.is_multiple_of(Self::SIZE)
+                        || next.get() <= first
+                        || end.get() > self.size
+                        || remaining == 0
+                        || !remaining.is_multiple_of(class.size())
+                    {
+                        return Err(invalid_data("invalid Firewood batch"));
+                    }
+                    batches.push((first, end.get()));
+                }
+                _ => return Err(invalid_data("incomplete Firewood batch")),
+            }
+        }
+        batches.sort_unstable();
+        let mut previous = Self::SIZE;
+        for (first, end) in batches {
+            if first < previous {
+                return Err(invalid_data("overlapping Firewood batches"));
+            }
+            previous = end;
+        }
+        Ok(())
     }
 
     /// Get the free lists
@@ -571,10 +650,10 @@ impl NodeStoreHeader {
 
     fn validate_size(&self, storage_size: u64) -> Result<(), Error> {
         let size = self.size;
-        if !size.is_multiple_of(LinearAddress::MIN_AREA_SIZE) {
+        if !size.is_multiple_of(Self::SIZE) {
             return Err(invalid_data(format!(
                 "database size {size} in header is not aligned to {}",
-                LinearAddress::MIN_AREA_SIZE
+                Self::SIZE
             )));
         }
         if size < Self::SIZE {
@@ -744,6 +823,25 @@ mod tests {
         assert_eq!(header.root_hash(), None);
     }
 
+    #[test]
+    fn invalid_batch_cursors_fail_before_reuse() {
+        let mut valid = NodeStoreHeader::new(NodeHashAlgorithm::Ethereum);
+        let class = AreaIndex::for_pack(4096).unwrap();
+        valid.allocate_fresh(class).unwrap();
+        valid.validate_batches().unwrap();
+        let mut bad = valid;
+        bad.fresh[class] = None;
+        assert!(bad.validate_batches().is_err());
+        bad = valid;
+        bad.fresh[class] = bad.fresh[class].unwrap().advance(16);
+        assert!(bad.validate_batches().is_err());
+        bad = valid;
+        let other = AreaIndex::for_node(4096, false).unwrap();
+        bad.fresh[other] = bad.fresh[class];
+        bad.ends[other] = bad.ends[class];
+        assert!(bad.validate_batches().is_err());
+    }
+
     fn header_with_size(size: u64) -> NodeStoreHeader {
         let mut header = NodeStoreHeader::new(NodeHashAlgorithm::MerkleDB);
         header.set_size(size);
@@ -752,8 +850,8 @@ mod tests {
 
     #[test_case(NodeStoreHeader::SIZE, NodeStoreHeader::SIZE; "header only")]
     #[test_case(NodeStoreHeader::SIZE + 4096, NodeStoreHeader::SIZE + 4096; "exact length")]
-    #[test_case(NodeStoreHeader::SIZE + 16, NodeStoreHeader::SIZE + 4096; "trailing bytes past the high water mark")]
-    #[test_case(NodeStoreHeader::SIZE + 16, NodeStoreHeader::SIZE + 14; "unpadded last area")]
+    #[test_case(NodeStoreHeader::SIZE + 4096, NodeStoreHeader::SIZE + 8192; "trailing bytes past the high water mark")]
+    #[test_case(NodeStoreHeader::SIZE + 4096, NodeStoreHeader::SIZE + 14; "unpadded last area")]
     fn accepts_valid_size(size: u64, storage_size: u64) {
         header_with_size(size)
             .validate(NodeHashAlgorithm::MerkleDB, storage_size)

@@ -340,7 +340,7 @@ impl Node {
             .len()
             .checked_sub(area_size_index_position)
             .expect("area_size_index_position should always be <= encoded length");
-        let area_index = AreaIndex::from_size(node_size as u64)?;
+        let area_index = AreaIndex::for_node(node_size as u64, matches!(self, Node::Leaf(_)))?;
 
         // Update the first byte with the correct area size index
         encoded[area_size_index_position] = area_index.get();
@@ -797,7 +797,7 @@ than 126 bytes as the length would be encoded in multiple bytes.
 
         // Verify the area index corresponds to the node size, not total buffer
         assert_eq!(
-            AreaIndex::from_size(expected_size as u64).unwrap(),
+            AreaIndex::for_node(expected_size as u64, true).unwrap(),
             area_index,
             "Area index should be calculated from node size only"
         );

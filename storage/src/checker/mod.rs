@@ -147,7 +147,7 @@ impl TrieStats {
         let smallest = if index.is_pack() {
             AreaIndex::for_pack(used)
         } else {
-            AreaIndex::from_size(used)
+            AreaIndex::for_node(used, matches!(node, Node::Leaf(_)))
         }
         .expect("record fits in its checked area");
         let (areas, bytes, low_occupancy) = match node {
@@ -273,9 +273,17 @@ where
         if let Some(progress_bar) = &opt.progress_bar {
             progress_bar.set_message("Traversing free lists...");
         }
-        let (free_list_stats, free_list_traverse_errors) =
+        let (mut free_list_stats, free_list_traverse_errors) =
             self.visit_freelist(header.free_lists(), &mut visited, opt.progress_bar.as_ref());
         errors.extend(free_list_traverse_errors);
+        for (class, start, bytes) in header.unissued() {
+            let parent = StoredAreaParent::FreeList(crate::FreeListParent::FreeListHead(class));
+            if let Err(e) = visited.insert_area(start, bytes, parent) {
+                errors.push(e);
+            }
+            let count = free_list_stats.area_counts.entry(class.size()).or_default();
+            *count = count.saturating_add(bytes.checked_div(class.size()).unwrap_or_default());
+        }
 
         // 4. report leaked areas (areas that have not yet been visited)
         if let Some(progress_bar) = &opt.progress_bar {
@@ -757,27 +765,8 @@ where
             }
         }
 
-        // We encountered an error, split the rest of the leaked range into areas using heuristics
-        // The heuristic is to split the leaked range into areas of the largest size possible - we assume `AREA_SIZE` is in ascending order
-        for (area_index, area_size) in area_size_iter().rev() {
-            loop {
-                let next_addr = current_addr
-                    .advance(area_size)
-                    .expect("address overflow is impossible");
-                if next_addr <= *leaked_range.end {
-                    leaked.push((current_addr, area_index));
-                    if let Some(progress_bar) = progress_bar {
-                        progress_bar.inc(area_size);
-                    }
-                    current_addr = next_addr;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        // we assume that all areas are aligned to `MIN_AREA_SIZE`, in which case leaked ranges can always be split into free areas perfectly
-        debug_assert_eq!(current_addr, *leaked_range.end);
+        // An unreadable suffix has no trustworthy class. Guessing would let
+        // other node kinds occupy its pages. Leave it for a rebuild.
         leaked
     }
 }
@@ -863,7 +852,7 @@ mod test {
             test_write_new_node(nodestore, &leaf, high_watermark);
         high_watermark += stored_area_size;
         total_leaf_bytes_written += bytes_written;
-        let area_count = leaf_area_counts.get_mut(&stored_area_size).unwrap();
+        let area_count = leaf_area_counts.entry(stored_area_size).or_default();
         *area_count = area_count.saturating_add(1);
 
         let mut branch_children = Children::new();
@@ -940,21 +929,17 @@ mod test {
         header: NodeStoreHeader,
     }
 
-    // Free list 1: 2048 bytes
-    // Free list 2: 8192 bytes
-    // Free list 3: 96 bytes
     // ----------------------------------------------------------------------------------------------------------------------------------------------------
     // | header | empty | free_list1_area3 | free_list1_area2 | overlap | free_list1_area1 | free_list2_area1 | free_list2_area2 | gap | free_list3_area1 |
     // ----------------------------------------------------------------------------------------------------------------------------------------------------
     //                                                             ^ free_list1_area1 and free_list1_area2 overlap by 16 bytes      ^ 1 byte
-    //              ^ 16 empty bytes to ensure that free_list1_area1, free_list1_area2, and free_list2_area1 are page-aligned                ^ missaligned
     #[expect(clippy::arithmetic_side_effects)]
     fn gen_test_freelist_with_errors<H: HashMode>(
         nodestore: &NodeStore<Committed, MemStore, H>,
     ) -> TestFreelist {
-        const AREA_INDEX1: AreaIndex = area_index!(9); // 2048
-        const AREA_INDEX2: AreaIndex = area_index!(12); // 16384
-        const AREA_INDEX3: AreaIndex = area_index!(3); // 96
+        const AREA_INDEX1: AreaIndex = area_index!(9);
+        const AREA_INDEX2: AreaIndex = area_index!(12);
+        const AREA_INDEX3: AreaIndex = area_index!(3);
 
         let mut free_lists = FreeLists::default();
         let mut high_watermark = NodeStoreHeader::SIZE + 16; // + 16 to create overlap
@@ -1524,61 +1509,21 @@ mod test {
 
     #[hash_mode]
     #[test]
-    // This test creates a linear set of free areas and free them.
-    // When traversing it should break consecutive areas.
-    #[expect(clippy::arithmetic_side_effects)]
-    fn split_range_of_zeros_into_leaked_areas<H: HashMode>() {
+    fn unknown_class_is_not_reassigned<H: HashMode>() {
         let memstore = MemStore::new(Vec::new());
         let nodestore: NodeStore<Committed, _, H> =
             NodeStore::new_empty_committed(memstore.into(), DeletedNodeTracking::Enabled);
-
-        let expected_leaked_area_indices = vec![
-            area_index!(8),
-            area_index!(7),
-            area_index!(4),
-            area_index!(2),
-            AreaIndex::MIN,
-        ];
-        let expected_leaked_area_sizes = expected_leaked_area_indices
-            .iter()
-            .map(|i| i.size())
-            .collect::<Vec<_>>();
-        assert_eq!(expected_leaked_area_sizes, vec![1024, 768, 128, 64, 16]);
-        let expected_offsets = expected_leaked_area_sizes
-            .iter()
-            .scan(0, |acc, i| {
-                let offset = *acc;
-                *acc += i;
-                LinearAddress::new(NodeStoreHeader::SIZE + offset)
-            })
-            .collect::<Vec<_>>();
-
-        // write an zeroed area
-        let leaked_range_size = expected_leaked_area_sizes.iter().sum();
-        test_write_zeroed_area(&nodestore, leaked_range_size, NodeStoreHeader::SIZE);
-
-        // check the leaked areas
-        let leaked_range = &nonzero!(NodeStoreHeader::SIZE).into()
-            ..&LinearAddress::new(
-                NodeStoreHeader::SIZE
-                    .checked_add(leaked_range_size)
-                    .unwrap(),
-            )
-            .unwrap();
-        let (leaked_areas_offsets, leaked_area_size_indices): (Vec<LinearAddress>, Vec<AreaIndex>) =
-            nodestore
-                .split_range_into_leaked_areas(leaked_range, None)
-                .into_iter()
-                .unzip();
-
-        // assert that all leaked areas end up on the free list
-        assert_eq!(leaked_areas_offsets, expected_offsets);
-        assert_eq!(leaked_area_size_indices, expected_leaked_area_indices);
+        let begin = LinearAddress::new(NodeStoreHeader::SIZE).unwrap();
+        let end = begin.advance(4096).unwrap();
+        test_write_zeroed_area(&nodestore, 4096, begin.get());
+        assert_eq!(
+            nodestore.split_range_into_leaked_areas(&begin..&end, None),
+            Vec::new()
+        );
     }
 
     #[hash_mode]
     #[test]
-    // With both valid and invalid areas in the range, return the valid areas until reaching one invalid area, then use heuristics to split the rest of the range.
     #[expect(clippy::arithmetic_side_effects)]
     fn split_range_into_leaked_areas_test<H: HashMode>() {
         let memstore = MemStore::new(Vec::new());
@@ -1587,23 +1532,19 @@ mod test {
 
         // write two free areas
         let mut high_watermark = NodeStoreHeader::SIZE;
-        test_write_free_area(&nodestore, None, area_index!(8), high_watermark); // 1024
+        test_write_free_area(&nodestore, None, area_index!(8), high_watermark);
         high_watermark += area_index!(8).size();
-        test_write_free_area(&nodestore, None, area_index!(7), high_watermark); // 768
+        test_write_free_area(&nodestore, None, area_index!(7), high_watermark);
         high_watermark += area_index!(7).size();
         // write an zeroed area
         test_write_zeroed_area(&nodestore, 768, high_watermark);
         high_watermark += 768;
         // write another free area
-        test_write_free_area(&nodestore, None, area_index!(8), high_watermark); // 1024
+        test_write_free_area(&nodestore, None, area_index!(8), high_watermark);
         high_watermark += area_index!(8).size();
 
-        let expected_indices = vec![
-            area_index!(8),
-            area_index!(7),
-            area_index!(8),
-            area_index!(7),
-        ];
+        // The zeroed region no longer carries a reliable slot boundary.
+        let expected_indices = vec![area_index!(8), area_index!(7)];
         let expected_sizes = expected_indices
             .iter()
             .map(|i| i.size())
