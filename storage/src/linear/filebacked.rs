@@ -15,6 +15,7 @@
 )]
 
 mod mapped;
+pub use mapped::expect_cold_reads;
 
 use std::fs::File;
 use std::fs::OpenOptions;

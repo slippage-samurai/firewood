@@ -3,10 +3,12 @@
 //! Read-only, demand-faulted views of a growing database. A map owns only
 //! address space. The kernel decides which pages stay resident.
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io;
 use std::sync::OnceLock;
 
+use memmap2::Advice;
 use memmap2::MmapOptions;
 use memmap2::MmapRaw;
 use parking_lot::RwLock;
@@ -22,6 +24,15 @@ const MAX_MAPPED: u64 = 65536 * SEGMENT;
 // A mapping may coexist with a pwrite, but a borrowed slice of the overwritten
 // area may not. Only take the range lock for the duration of the callback.
 type Segment = RwLock<OnceLock<Option<MmapRaw>>>;
+
+thread_local!(static COLD: Cell<bool> = const { Cell::new(false) });
+
+/// Without kernel read-ahead a cold pack faults page by page. While set, this thread asks
+/// for the whole node first. That is a system call per lookup, 2.5 times the price of a
+/// lookup already in memory, so only set it where reads are known to hit the disk.
+pub fn expect_cold_reads(on: bool) {
+    COLD.set(on);
+}
 
 #[derive(Debug, Default)]
 struct Directory {
@@ -87,8 +98,17 @@ impl Mappings {
                     .len(extent as usize)
                     .map_raw_read_only(file)
                     .ok()
+                    .inspect(|map| {
+                        // Trie lookups land anywhere. Kernel read-ahead turned one node into
+                        // 264 KiB of disk traffic on a volume with an 8 MiB window.
+                        let _ = map.advise(Advice::Random);
+                    })
             })
             .as_ref()?;
+
+        if COLD.get() {
+            let _ = map.advise_range(Advice::WillNeed, start, len.min(crate::pack::LIMIT));
+        }
 
         // SAFETY: the extent is within the file and the range within the map.
         // The directory guard excludes truncation, remapping and batched writes.

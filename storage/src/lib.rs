@@ -85,6 +85,7 @@ pub use linear::ReadableStorage;
 pub use linear::WritableStorage;
 pub use linear::filebacked::FREE_LIST_CACHE_ENTRY_SIZE;
 pub use linear::filebacked::FileBacked;
+pub use linear::filebacked::expect_cold_reads;
 pub use linear::memory::MemStore;
 pub use node::BranchNode;
 pub use node::Child;
